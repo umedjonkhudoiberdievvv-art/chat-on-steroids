@@ -2955,7 +2955,7 @@ function livePageHoldsTurn(sessionId: string, conversationId: string, turnId: st
  * Whether the record's open turn is one nobody can end: it is not running, no page holds it, no tool call of it
  * runs, no Stop is already queued for it, and no browser reports the chat open.
  */
-async function turnNoPageHolds(sessionId: string, conversationId: string, turnId: string): Promise<boolean> {
+async function turnNoPageHolds(sessionId: string, conversationId: string, turnId: string, allowHeld = false): Promise<boolean> {
   if (!turnId) return false;
   const session = await getSession(sessionId);
   if (session?.conversationId !== conversationId || session.activeTurnId !== turnId || await conversationWasSuperseded(conversationId)) return false;
@@ -2965,7 +2965,13 @@ async function turnNoPageHolds(sessionId: string, conversationId: string, turnId
   // detached, or never created for this turn) must not strand the turn (#2284).
   if (chatHolders(conversationId).length > 0 && livePageHoldsTurn(sessionId, conversationId, turnId)) return false;
   if (commands.some(entry => entry.spec.type === 'stop' && entry.spec.sessionId === sessionId && entry.spec.turnId === turnId)) return false;
-  const stoppable = await stoppableTurn(sessionId);
+  const controls = await sessionControlsFor(sessionId);
+  // After a Stop already timed out, or once recovery marked the chat pageless, an in-memory held-turn
+  // entry in the recorder does not mean a live page holds it (#2284).
+  if (allowHeld || pagelessChats.has(conversationId)) return controls.activeTurnId === null;
+  const stoppable = controls.activeTurnId ?? controls.heldTurnId ?? null;
+  // A held turn whose page detached is still endable by the person's Stop; a page that
+  // still holds this exact turn is not (#2284 residual).
   return stoppable === null || (stoppable === turnId && !livePageHoldsTurn(sessionId, conversationId, turnId));
 }
 export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
@@ -2988,6 +2994,7 @@ export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
       await endOwnWorkAfterStop(sessionId, expectedTurnId, before, options.from ?? 'the app');
       logInfo(`bridge: Stop for turn ${expectedTurnId} in ${id} ended it in the record: no browser page held the chat`);
       changed();
+      scheduleDeliver();
       return sessionControlsFor(sessionId);
     }
   }
@@ -3076,7 +3083,7 @@ export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
  */
 async function endTurnOfGivenUpStop(spec: Extract<CommandSpec, { type: 'stop' }>): Promise<void> {
   try {
-    if (!await turnNoPageHolds(spec.sessionId, spec.conversationId, spec.turnId)) {
+    if (!await turnNoPageHolds(spec.sessionId, spec.conversationId, spec.turnId, true)) {
       logInfo(`bridge: the given-up Stop for turn ${spec.turnId} in ${spec.conversationId} left the turn as it is: a page holds the chat, the turn moved on or something still runs for it`);
       return;
     }
