@@ -3821,8 +3821,17 @@ export function refreshSessionControls(): Promise<void> {
 
 function createControlsRefreshTask(after?: Promise<void>): ControlsRefreshTask {
   const task: ControlsRefreshTask = { promise: Promise.resolve(), successor: null, started: false, settled: false };
-  const run = () => { task.started = true; return refreshSessionControlsNow(); };
-  const work = after ? after.then(run, run) : Promise.resolve().then(run);
+  const run = () => {
+    const work = refreshSessionControlsNow();
+    // Calls made in the same turn share this read; only a call arriving after the turn
+    // starts is a genuine trailing refresh. Marking `started` synchronously made two
+    // same-tick callers (one fire-and-forget) run the read twice.
+    queueMicrotask(() => { task.started = true; });
+    return work;
+  };
+  // Start the first read before returning, preserving the old async function's synchronous
+  // prefix: callers can replace an IPC stub or change selection immediately after this call.
+  const work = after ? after.then(run, run) : run();
   task.promise = work.then(
     () => { task.settled = true; },
     error => { task.settled = true; throw error; }
