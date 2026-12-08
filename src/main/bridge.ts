@@ -2951,6 +2951,16 @@ function livePageHoldsTurn(sessionId: string, conversationId: string, turnId: st
   return !!live && live.activeTurnId === turnId;
 }
 
+/** Recheck under the same conditions as turnNoPageHolds right before ending a turn: a
+ * turn that is still generating (its activity has not expired) or is held by a live page
+ * must not be ended in the record. A holder browser alone is not a live page (#2284). */
+function turnStillUnheld(sessionId: string, conversationId: string, turnId: string): boolean {
+  if (runningToolCalls(conversationId) > 0) return false;
+  if (chatHolders(conversationId).length > 0 && livePageHoldsTurn(sessionId, conversationId, turnId)) return false;
+  const activityExpiry = sessionActivityExpiresAt({ id: sessionId, conversationId, activeTurnId: turnId } as SessionSummary);
+  if (activityExpiry !== undefined) return activityExpiry === null || activityExpiry <= Date.now();
+  return liveConversations().find(entry => entry.conversationId === conversationId && entry.sessionId === sessionId)?.activeTurnId !== turnId;
+}
 /**
  * Whether the record's open turn is one nobody can end: it is not running, no page holds it, no tool call of it
  * runs, no Stop is already queued for it, and no browser reports the chat open.
@@ -2990,7 +3000,9 @@ export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
     // asked to stop anything, and nothing else would ever end it (#2284). The person's Stop ends it in the record.
     const before = await sessionControlsFor(sessionId);
     if (await endUnreachableTurn(sessionId, id, expectedTurnId, 'the person stopped this turn; no browser page held the chat',
-        () => !livePageHoldsTurn(sessionId, id, expectedTurnId) && runningToolCalls(id) === 0)) {
+        () => pagelessChats.has(id)
+          ? turnStillUnheld(sessionId, id, expectedTurnId)
+          : !livePageHoldsTurn(sessionId, id, expectedTurnId) && runningToolCalls(id) === 0)) {
       await endOwnWorkAfterStop(sessionId, expectedTurnId, before, options.from ?? 'the app');
       logInfo(`bridge: Stop for turn ${expectedTurnId} in ${id} ended it in the record: no browser page held the chat`);
       changed();
@@ -3089,7 +3101,7 @@ async function endTurnOfGivenUpStop(spec: Extract<CommandSpec, { type: 'stop' }>
     }
     const before = await sessionControlsFor(spec.sessionId);
     if (!await endUnreachableTurn(spec.sessionId, spec.conversationId, spec.turnId, 'the person stopped this turn; the Stop was given up and no browser page held the chat',
-        () => !livePageHoldsTurn(spec.sessionId, spec.conversationId, spec.turnId) && runningToolCalls(spec.conversationId) === 0)) {
+        () => turnStillUnheld(spec.sessionId, spec.conversationId, spec.turnId))) {
       logInfo(`bridge: the given-up Stop for turn ${spec.turnId} in ${spec.conversationId} did not end it: a browser reported the chat, the turn moved on or the session changed while it was being ended`);
       return;
     }
