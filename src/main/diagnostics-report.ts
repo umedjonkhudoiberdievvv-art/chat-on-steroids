@@ -53,7 +53,7 @@ export interface ProcessMemory { kind: 'main' | 'window' | 'chatgpt' | 'page' | 
 export interface WindowPageStats { heapUsedMB?: number; heapTotalMB?: number; heapLimitMB?: number; domNodes?: number; openHours?: number }
 
 /** Settings keys that name, address or unlock something. Never reported, whatever their value. */
-const PRIVATE_SETTING = /(tunnel|profile|path|root|folder|prompt|url|key|token|secret|name|email|instruction|objective|allowlist|rules|binary|suffix|^id$|Id$)/i;
+const PRIVATE_SETTING = /(tunnel|profile|path|root|folder|prompt|url|key|token|secret|name|email|instruction|objective|allowlist|rules|binary|suffix|topic|server|^id$|Id$)/i;
 
 /** On/off values, numbers and short option names only; lists by length. */
 export function reportableSettings(value: unknown, prefix = ''): string[] {

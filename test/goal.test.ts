@@ -1080,6 +1080,20 @@ describe('the reply', () => {
     expect(prompts.GOAL_LOOP_TRAILER).not.toMatch(/only the user can take/i);
   });
 
+  it('detects consecutive answers that only declare completion or waiting, without progress (#2357)', () => {
+    const rounds = (...answers: string[]) => answers.flatMap((content, index) => [
+      { role: 'user', content: `step ${index}` },
+      { role: 'assistant', content }
+    ]) as never[];
+    expect(goal.goalStalledWaiting(rounds(
+      'GOAL COMPLETE — TERMINATE AUTOMATIC CONTINUATION',
+      'Awaiting manual Goal deactivation; no further work initiated.'
+    ))).toMatch(/Awaiting manual/);
+    expect(goal.goalStalledWaiting(rounds('Awaiting manual Goal deactivation.'))).toBeNull();
+    expect(goal.goalStalledWaiting(rounds('Implemented the parser.', 'Now running the test suite.'))).toBeNull();
+    expect(goal.goalStalledWaiting(rounds('Waiting for the test result.', 'Tests pass; shipping the fix.'))).toBeNull();
+  });
+
   it('sends nothing when the model says the goal is met', async () => {
     const sessionId = await seed('c-done');
     globalThis.fetch = (async () => stream([delta('NO_REPLY'), 'data: [DONE]\n'])) as never;

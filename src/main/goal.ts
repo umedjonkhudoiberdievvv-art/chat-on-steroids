@@ -481,7 +481,7 @@ const goalReplies = new Map<string, GoalReplyObligation>();
  * every final assistant reply this app records, each one fsynced before its HTTP 200, so an
  * unbounded ledger would make every reply in every chat pay for every chat that came before.
  */
-const GOAL_REPLY_TTL_MS = 12 * 60 * 60_000;
+export const GOAL_REPLY_TTL_MS = 12 * 60 * 60_000;
 const MAX_GOAL_REPLIES = 200;
 
 /** Retires expired pickups and caps the stable-final ledger to its newest conversations. */
@@ -2377,6 +2377,10 @@ async function run(draft: GoalDraft): Promise<void> {
     // "done" in ten minutes. Loop is exempt; repeating is its job.
     const repeated = draft.mode === 'goal' ? goalRepeatsItself(messages) : null;
     if (repeated !== null) return pauseRepeatingGoal(draft, repeated);
+    // Two rounds that only declare completion or a human-only wait are stagnation, not progress:
+    // drafting another "remain paused" instruction cannot advance them (#2357).
+    const stalled = draft.mode === 'goal' ? goalStalledWaiting(messages) : null;
+    if (stalled !== null) return pauseStalledGoal(draft, stalled);
     // Typed rather than written. See humanReply: the em dashes go, and a couple of the
     // mistakes a person leaves behind go in. After the NO_REPLY test above, never before it.
     const reviewed = reviewLine ? `\n\n${reviewLine}` : '';
@@ -2897,6 +2901,25 @@ export function goalRepeatsItself(messages: readonly ChatMessage[], rounds = REP
   return key && last.every(answer => answerKey(answer) === key) ? last.at(-1)!.trim() : null;
 }
 
+/** Declarations that no autonomous instruction can advance: complete, paused, or only a person can act. */
+const STALLED_WAITING_ANSWER = /\b(?:goal complete|task complete|all (?:the )?(?:requested )?work (?:is )?(?:complete|completed|done|finished)|no further (?:work|action|instruction)|nothing (?:else )?(?:to do|remaining)|remain(?:s|ing)? paused|stay paused|paused until|awaiting (?:manual|human|user)|waiting for (?:manual|human|the user|your)|manual (?:deactivation|intervention|action|input|approval)|only (?:the )?(?:user|person|owner) can|requires? (?:manual|human|user) (?:deactivation|intervention|action|input|approval))\b/i;
+
+/**
+ * Two consecutive rounds that only declare completion or waiting for a person (#2357): asking
+ * again produces another instruction to stay paused, not progress. Exported for tests.
+ */
+export function goalStalledWaiting(messages: readonly ChatMessage[], rounds = 2): string | null {
+  const finals: string[] = [];
+  let inRound = false;
+  for (const message of messages) {
+    if (message.role === 'user') { inRound = true; finals.push(''); continue; }
+    if (inRound) finals[finals.length - 1] = message.content;
+  }
+  const last = finals.slice(-rounds);
+  if (last.length < rounds) return null;
+  return last.every(answer => STALLED_WAITING_ANSWER.test(answer)) ? last.at(-1)!.trim() : null;
+}
+
 /** The step reviewer found a problem Goal cannot safely go past (#1832): pause, and tell the person. */
 async function pauseForReview(draft: GoalDraft, finding: string): Promise<void> {
   logInfo(`goal: the reviewer found a problem Goal cannot safely go past in ${draft.conversationId}; pausing Goal`);
@@ -2921,6 +2944,20 @@ async function pauseRepeatingGoal(draft: GoalDraft, answer: string): Promise<voi
     'Goal sees answers, not tool results, so asking again would only repeat itself. Check the chat, then send a message or switch Goal back on.').catch(() => undefined);
   const { noticeChatStopped } = await import('./stuck-notice.js');
   noticeChatStopped('Goal paused', 'ChatGPT gave the same answer three times in a row, so Goal stopped asking. Open the chat to continue.', draft.sessionId);
+  draft.reply = '';
+  settle(draft, 'no-reply');
+}
+
+/** Two rounds with no autonomous progress left (#2357): pause instead of drafting another wait. */
+async function pauseStalledGoal(draft: GoalDraft, answer: string): Promise<void> {
+  logInfo(`goal: ${draft.conversationId} only declared completion or waiting in consecutive rounds; pausing Goal instead of asking again`);
+  await setGoalSwitchNow(draft.conversationId, 'goal', false, undefined, 'Goal itself (no progress left)').catch(() => undefined);
+  const shown = answer.length > 80 ? `${answer.slice(0, 77)}...` : answer;
+  const { recordNote } = await import('./session/recorder.js');
+  await recordNote(draft.sessionId, `Goal paused: ChatGPT only declared completion or waiting ("${shown}"). ` +
+    'No further instruction can advance that, so Goal stopped asking. Check the chat, then send a message or switch Goal back on.').catch(() => undefined);
+  const { noticeChatStopped } = await import('./stuck-notice.js');
+  noticeChatStopped('Goal paused', 'ChatGPT only declared completion or waiting, so Goal stopped asking. Open the chat to continue.', draft.sessionId);
   draft.reply = '';
   settle(draft, 'no-reply');
 }

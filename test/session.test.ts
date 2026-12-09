@@ -1807,6 +1807,56 @@ describe('session store', () => {
     })]);
   });
 
+  it('derives a Goal candidate from a completed tool-less turn even when the page did not flag the final', async () => {
+    const conversationId = 'c-goal-tool-less-completed';
+    const batch = [
+      { kind: 'turn_start', time: 10, turnId: 'g-tool-less' },
+      {
+        kind: 'assistant_message',
+        time: 15,
+        turnId: 'g-tool-less',
+        messageId: 'assistant-tool-less-final',
+        text: 'A short answer with no tool call.',
+        state: 'final',
+        final: true
+      },
+      { kind: 'turn_end', time: 20, turnId: 'g-tool-less', outcome: 'completed' }
+    ] as const;
+    const first = await recordChatObservations(conversationId, [...batch]);
+
+    expect(first.goalCandidates).toEqual([expect.objectContaining({
+      replyId: 'assistant-tool-less-final',
+      turnId: 'g-tool-less'
+    })]);
+
+    // A replay of the same final in a later batch mints nothing new: the page saw it again
+    // without its flag, and the first batch already recorded the one decision to make.
+    const replayed = await recordChatObservations(conversationId, [batch[1]!]);
+    expect(replayed.goalCandidates).toEqual([]);
+  });
+
+  it('marks the record incomplete when adopted page history contains unseen turns', async () => {
+    const conversationId = 'c-history-gap-marker';
+    const known = await recordChatObservations(conversationId, [
+      { kind: 'user_message', time: 10, messageId: 'known-user', text: 'before the gap' },
+      { kind: 'turn_start', time: 11, turnId: 'g-known' },
+      { kind: 'assistant_message', time: 12, turnId: 'g-known', messageId: 'known-final', text: 'known answer', state: 'final', final: true }
+    ]);
+    const unseen = [
+      { kind: 'user_message', time: 20, messageId: 'unseen-user', text: 'while the page was away', authoredTime: true, authoredAt: 20 },
+      { kind: 'assistant_message', time: 25, messageId: 'unseen-final', text: 'the answer while away', state: 'final', final: true, authoredTime: true, authoredAt: 25 }
+    ] as const;
+
+    await recordChatObservations(conversationId, [...unseen]);
+    const notes = await readEvents(known.sessionId!, { kinds: ['note'] });
+    expect(notes).toHaveLength(1);
+    expect(notes[0]?.kind === 'note' && notes[0].message.text).toContain('may be incomplete');
+
+    // Replaying the same adopted history does not mark the gap twice.
+    await recordChatObservations(conversationId, [...unseen]);
+    expect(await readEvents(known.sessionId!, { kinds: ['note'] })).toHaveLength(1);
+  });
+
   it('does not spend an earlier uncertain boundary while a newer turn is still open', async () => {
     const conversationId = 'c-goal-newer-turn-open';
     await recordChatObservations(conversationId, [

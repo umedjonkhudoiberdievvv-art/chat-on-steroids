@@ -292,7 +292,7 @@ interface Reply {
 function request(
   method: string,
   path: string,
-  options: { body?: unknown; origin?: string | null; auth?: string | null; raw?: string; extensionVersion?: string; protocol?: number; extensionBuild?: string; browser?: string; host?: string; engine?: string; userAgent?: string } = {}
+  options: { body?: unknown; origin?: string | null; auth?: string | null; raw?: string; extensionVersion?: string; protocol?: number; extensionBuild?: string; browser?: string; host?: string; hostHeader?: string; engine?: string; userAgent?: string } = {}
 ): Promise<Reply> {
   const url = new URL(path, base);
   const payload = options.raw ?? (options.body === undefined ? null : JSON.stringify(options.body));
@@ -307,6 +307,7 @@ function request(
   if (options.host) headers['x-extension-host'] = options.host;
   if (options.engine) headers['x-extension-engine'] = options.engine;
   if (options.userAgent) headers['user-agent'] = options.userAgent;
+  if (options.hostHeader) headers.host = options.hostHeader;
   if (payload !== null) {
     headers['content-type'] = 'application/json';
     headers['content-length'] = String(Buffer.byteLength(payload));
@@ -1345,6 +1346,20 @@ describe('who is allowed to talk to it', () => {
   it('refuses a preflight that arrives without an Origin', async () => {
     const reply = await request('OPTIONS', '/events', { origin: null, auth: null });
     expect(reply.status).toBe(403);
+  });
+
+  it('refuses a web page preflight instead of echoing its origin', async () => {
+    const reply = await request('OPTIONS', '/events', { origin: 'https://chatgpt.com', auth: null });
+    expect(reply.status).toBe(403);
+    expect(reply.headers['access-control-allow-origin']).toBeUndefined();
+  });
+
+  it('refuses a non-loopback Host (DNS rebinding shape)', async () => {
+    const reply = await request('GET', '/hello', { auth: null, hostHeader: 'evil.example:8765' });
+    expect(reply.status).toBe(403);
+    expect(reply.body.error).toBe('forbidden_host');
+    const pair = await request('POST', '/pair', { auth: null, hostHeader: 'evil.example:8765' });
+    expect(pair.status).toBe(403);
   });
 });
 
@@ -15830,7 +15845,7 @@ describe('unattributed activity recovery', () => {
       await vi.advanceTimersByTimeAsync(1000);
       await events(chat, [{ kind: 'assistant_message', messageId: 'closed-goal-final', turnId: 'closed-goal-turn', time: Date.now(),
         text: 'Done.', final: true, state: 'final', activeNow: true, goalEligible: true }, endTurn('closed-goal-turn', 'completed')]);
-      expect((await sessionControlsFor(sessionId)).goalWait).toEqual({ reason: 'settling' });
+      expect((await sessionControlsFor(sessionId)).goalWait).toEqual(expect.objectContaining({ reason: 'settling', until: expect.any(Number) }));
       // The person closes the tab before the page asked for a decision: the turn stays owed,
       // and browser recovery waits for the page, so nothing is settling any more.
       await request('POST', '/closed', { body: { conversationId: chat, manual: true } });
@@ -15839,7 +15854,7 @@ describe('unattributed activity recovery', () => {
       expect((await sessionControlsFor(sessionId)).goalWait).toEqual({ reason: 'closed' });
       // The page returns: the owed turn is collected there again.
       await request('GET', `/activity?conversationId=${chat}`);
-      expect((await sessionControlsFor(sessionId)).goalWait).toEqual({ reason: 'settling' });
+      expect((await sessionControlsFor(sessionId)).goalWait).toEqual(expect.objectContaining({ reason: 'settling', until: expect.any(Number) }));
     } finally { vi.useRealTimers(); }
   });
 
@@ -15859,8 +15874,8 @@ describe('unattributed activity recovery', () => {
         text: 'The page says complete.', final: true, state: 'final', activeNow: true, goalEligible: true }, endTurn('mcp-native-final', 'completed')]);
       expect((await getSession(sessionId))?.activeTurnId).toBeNull();
       expect(sessionInputActivity((await getSession(sessionId))!)).toMatchObject({ exact: false, possible: false });
-      expect((await sessionControlsFor(sessionId)).goalWait).toEqual({ reason: 'settling' });
-      expect((await request('GET', `/activity?conversationId=${chat}`)).body.goal.wait).toEqual({ reason: 'settling' });
+      expect((await sessionControlsFor(sessionId)).goalWait).toEqual(expect.objectContaining({ reason: 'settling', until: expect.any(Number) }));
+      expect((await request('GET', `/activity?conversationId=${chat}`)).body.goal.wait).toEqual(expect.objectContaining({ reason: 'settling', until: expect.any(Number) }));
       // Recording a pre-final call late cannot recreate the consumed silence window.
       await vi.advanceTimersByTimeAsync(1000);
       await attributed(chat, false, lastWork);
@@ -17622,7 +17637,7 @@ describe('the goal loop over the bridge', () => {
       spawn({ workers: [{ task: 'carry the second half of this chat’s work' }], caller: { conversationId: chat } });
       expect(bindConversation('worker-1', workerChat)).toBe(true);
 
-      const held = { reason: 'workers' }, settling = { reason: 'settling' };
+      const held = { reason: 'workers' }, settling = expect.objectContaining({ reason: 'settling', until: expect.any(Number) });
       expect((await sessionControlsFor(sessionId)).goalWait).toEqual(waiting ? held : settling);
       expect((await request('GET', `/activity?conversationId=${chat}`)).body.goal.wait)
         .toEqual(waiting ? held : settling);
@@ -17666,7 +17681,7 @@ describe('the goal loop over the bridge', () => {
       expect((await sessionControlsFor(sessionId)).goalWait).toEqual(held);
       expect((await request('GET', `/activity?conversationId=${chat}`)).body.goal.wait).toEqual(held);
       await vi.advanceTimersByTimeAsync(REVIEW_MAX_MS);
-      expect((await sessionControlsFor(sessionId)).goalWait).toEqual({ reason: 'settling' });
+      expect((await sessionControlsFor(sessionId)).goalWait).toEqual(expect.objectContaining({ reason: 'settling', until: expect.any(Number) }));
     } finally { vi.useRealTimers(); }
   });
 
@@ -17739,7 +17754,7 @@ describe('the goal loop over the bridge', () => {
       spawn({ workers: [{ task: 'belongs to somebody else entirely' }], caller: { conversationId: stranger } });
       expect(bindConversation('worker-1', 'cafe0097-0000-4000-8000-000000000097')).toBe(true);
 
-      expect((await sessionControlsFor(sessionId)).goalWait).toEqual({ reason: 'settling' });
+      expect((await sessionControlsFor(sessionId)).goalWait).toEqual(expect.objectContaining({ reason: 'settling', until: expect.any(Number) }));
       await vi.advanceTimersByTimeAsync(120_001);
       await sweepStaleSwarm(Date.now());
       expect((await request('GET', '/status')).body.repairs ?? [])
@@ -20415,6 +20430,19 @@ describe('app requests to stop one exact active turn', () => {
         expect(getLog().some(entry => entry.message.includes('the given-up Stop for turn given-up-turn') && entry.message.includes('ended it in the record'))).toBe(true);
       }, { timeout: 10_000, interval: 50 });
     } finally { vi.useRealTimers(); }
+  });
+  it('ends a turn in the record when a holder browser polls but no page observes the chat (#2284 residual)', async () => {
+    const { stopSessionTurn } = await import('../src/main/bridge.js');
+    const conversationId = 'e8888888-aaaa-4bbb-8ccc-444444444444';
+    const sessionId = await active(conversationId, 'holder-dead-turn');
+    resetRecorderForTests(); // No live page observation survives: the page is gone.
+    // The browser itself is alive and still reports the tab open — a holder, but no page.
+    await request('POST', '/status', { body: { openConversations: [conversationId] }, browser: 'holder-browser' });
+
+    await stopSessionTurn(sessionId, 'holder-dead-turn');
+    expect((await getSession(sessionId))?.activeTurnId).toBeNull();
+    const ended = (await readEvents(sessionId, { kinds: ['turn_end'] })).filter(event => event.kind === 'turn_end');
+    expect(ended).toEqual([expect.objectContaining({ turnId: 'holder-dead-turn', outcome: 'stopped', source: 'app' })]);
   });
   it('ends an unheld turn once when two Stops arrive together (CodeRabbit on #2291)', async () => {
     const { stopSessionTurn } = await import('../src/main/bridge.js');

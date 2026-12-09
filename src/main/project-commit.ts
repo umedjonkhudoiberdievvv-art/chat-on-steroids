@@ -331,6 +331,12 @@ export async function commitProjectChanges(projectId: string, request: CommitReq
       logWarn('git commit: not committed (Git could not stage the chosen files)');
       throw new Error(`Git did not commit:\n${shown(added.stderr)}`);
     }
+    // Staging read the files again: an edit since the reviewed token must not be
+    // committed. Refusing here discards only this private index attempt; the
+    // person's own index (and whatever they staged in it) is untouched.
+    if (await changesToken(repo, snapshot.changes) !== request.expectedToken) {
+      throw refusal('git commit', 'The changes changed. Review them again before committing.');
+    }
     attempted = true;
     const committed = await execute(['commit', '--cleanup=whitespace', '-m', message, '--pathspec-from-file=-', '--pathspec-file-nul'],
       { input: `${paths.join('\0')}\0`, env: { ...LITERAL, GIT_REFLOG_ACTION: action }, indexFile, timeoutMs: 120_000 });
@@ -397,7 +403,9 @@ export async function commitProjectChanges(projectId: string, request: CommitReq
     throw recovery;
   }
   if (failure) throw failure;
-  const commit = accepted ? (await text(repo, ['rev-parse', '--short', accepted])) ?? accepted : '';
+  // The full accepted OID travels back to the dialog: a short form is display text,
+  // never the identity a later push may act on.
+  const commit = accepted ?? '';
   logInfo(`git commit: committed ${chosen.length} change(s)${created ? ' on a new branch' : ''}`);
   // Committed on the new branch, or on the branch it was on (a detached HEAD without one was refused).
   return { commit, branch: created ?? branch ?? '' };
@@ -418,11 +426,25 @@ function pushError(stderr: string): Error {
   return new Error(`Git could not push:\n${shown(stderr)}`);
 }
 
-/** Pushes the current branch; a branch without an upstream gets one on its remote. */
-export async function pushProject(projectId: string): Promise<{ branch: string; remote: string; tracking: boolean }> {
+/** The exact commit a commit step accepted, carried to the push step unchanged. */
+export interface AcceptedCommit {
+  branch: string;
+  commit: string;
+}
+
+/**
+ * Pushes the exact accepted commit to its branch's own name. The branch and HEAD are
+ * rechecked against that commit first: whatever moved since the commit step is
+ * reviewed and committed again, never pushed under its acceptance.
+ */
+export async function pushProject(projectId: string, accepted: AcceptedCommit): Promise<{ branch: string; remote: string; tracking: boolean }> {
   const repo = await context(projectId);
+  const moved = () => refusal('git push', 'The branch changed since that commit. Review it and commit again before pushing.');
+  if (!/^[0-9a-f]{40,64}$/.test(accepted.commit)) throw moved();
+  const resolved = await text(repo, ['rev-parse', '--verify', `${accepted.commit}^{commit}`]);
   const branch = await branchOf(repo);
-  if (!branch) throw refusal('git push', 'This folder is not on a branch. Check out a branch first.');
+  const head = await text(repo, ['rev-parse', '--verify', 'HEAD']);
+  if (!resolved || resolved !== accepted.commit || branch !== accepted.branch || head !== resolved) throw moved();
   const facts = await remoteFacts(repo);
   if (!facts.remote) throw refusal('git push', 'This repository has no remote to push to.');
   // Nothing may wait for a password or a host key: without a terminal it would wait forever.
@@ -435,11 +457,21 @@ export async function pushProject(projectId: string): Promise<{ branch: string; 
   // upstream: a branch made from origin/main tracks main, and is then refused or pushed into main.
   // The upstream is set only when there is none.
   const tracking = !facts.upstream;
-  const args = ['push', '--porcelain', ...(tracking ? ['-u'] : []), facts.remote, `HEAD:refs/heads/${branch}`];
+  const args = ['push', '--porcelain', ...(tracking ? ['-u'] : []), facts.remote, `${resolved}:refs/heads/${branch}`];
   const pushed = await runGit(repo.root, args, undefined, { timeoutMs: PUSH_TIMEOUT_MS, env });
   if (pushed.code !== 0) {
     logWarn('git push: refused by the remote or not reachable');
     throw pushError(`${pushed.stderr}\n${decode(pushed.stdout)}`);
+  }
+  // An explicit OID refspec pushes the accepted commit but does not itself record
+  // the upstream; set it the way `-u` would have, only once the push landed.
+  if (tracking) {
+    const upstream = await runGit(repo.root, ['branch', `--set-upstream-to=${facts.remote}/${branch}`, branch], undefined, { env });
+    if (upstream.code !== 0) {
+      logWarn('git push: pushed, but Git refused to set the upstream');
+      logInfo('git push: pushed the branch');
+      return { branch, remote: facts.remote, tracking: false };
+    }
   }
   logInfo(`git push: pushed the branch${tracking ? ' and set its upstream' : ''}`);
   return { branch, remote: facts.remote, tracking };

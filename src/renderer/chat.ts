@@ -147,6 +147,9 @@ const GOAL_SCROLL_MARGIN = 72;
 /** Page size and bounded staging capacity. A page is not a viewport: hundreds of
  * collapsed tool records can occupy less space than one authored message. */
 const MAX_TIMELINE_ROWS = 160;
+/** Hard residency bound, independent of the protected viewport window: a reader parked at the
+ * top while a long session streams must not retain (and paint) every event since opening. */
+const MAX_TIMELINE_RESIDENCY = 512;
 const TIMELINE_BATCH_SIZE = 30;
 const MAX_RENDERED_HTML_CHARS = 256 * 1024;
 const SESSION_PAGE_SIZE = 60;
@@ -5988,11 +5991,13 @@ function eventBody(event: SessionEvent, context?: { id: string; current: () => b
       paintMessageReaction(box, event.reaction);
       if (event.inputDelivery) {
         box.classList.add('has-input-receipt');
+        if (event.inputDelivery === 'offered') box.classList.add('is-awaiting-receipt');
         const receipt = el('span', 'input-receipt');
         const label = event.inputDelivery === 'offered' ? t("Sent to the active turn · awaiting receipt") : t("Delivery confirmed");
         receipt.title = label; receipt.setAttribute('aria-label', label);
         receipt.append(icon(event.inputDelivery === 'offered' ? 'i-clock' : 'i-check'));
         box.append(receipt);
+        if (event.inputDelivery === 'offered') box.append(el('span', 'said-origin input-receipt-label', () => t('Awaiting receipt')));
       }
       if (assets.length && (context?.id || selectedId)) {
         const id = context?.id ?? selectedId!, generation = selectionGeneration;
@@ -6382,12 +6387,34 @@ function retainTimelinePage(source: SessionEvent[], direction: 'older' | 'newer'
   const protectedIndexes = source.flatMap((event, index) => protectedSeqs.has(event.seq) || protectedKeys.has(itemKey({ kind: 'event', event })) ? [index] : []);
   const first = protectedIndexes[0] ?? source.length;
   const last = protectedIndexes.at(-1) ?? -1;
+  // The protected window normally spans a few dozen rows. If it (or the slice it forces) ever
+  // exceeds the hard residency bound, keep the protected segment nearest the reader plus one
+  // ordinary page at the direction's edge — never the whole span between them.
+  const boundedByResidency = (indexes: Iterable<number>): SessionEvent[] => {
+    const kept = new Set(indexes);
+    return chronological(source.filter((_, index) => kept.has(index)));
+  };
+  const protectedKept = (): number[] => {
+    if (last < first) return [];
+    let lo = first, hi = last;
+    if (hi - lo + 1 > MAX_TIMELINE_ROWS) {
+      if (direction === 'newer') hi = lo + MAX_TIMELINE_ROWS - 1;
+      else lo = hi - MAX_TIMELINE_ROWS + 1;
+    }
+    return Array.from({ length: hi - lo + 1 }, (_, offset) => lo + offset);
+  };
   if (direction === 'older') {
     const end = Math.min(source.length, Math.max(MAX_TIMELINE_ROWS, last + 1));
-    return chronological(source.slice(0, end));
+    if (end <= MAX_TIMELINE_RESIDENCY) return chronological(source.slice(0, end));
+    const indexes = new Set<number>(protectedKept());
+    for (let index = 0; index < Math.min(MAX_TIMELINE_ROWS, end); index++) indexes.add(index);
+    return boundedByResidency(indexes);
   }
   const start = Math.max(0, Math.min(source.length - MAX_TIMELINE_ROWS, first));
-  return chronological(source.slice(start));
+  if (source.length - start <= MAX_TIMELINE_RESIDENCY) return chronological(source.slice(start));
+  const indexes = new Set<number>(protectedKept().filter(index => index >= start));
+  for (let index = Math.max(start, source.length - MAX_TIMELINE_ROWS); index < source.length; index++) indexes.add(index);
+  return boundedByResidency(indexes);
 }
 
 // ------------------------------------------------------------ compaction rows
@@ -9452,7 +9479,8 @@ function scheduledLabel(entry: { scheduled?: { dueAt: number; late: boolean } })
 
 function inputMessageRow(entry: InputEntry, notice: boolean): HTMLElement {
   const row = el('div', 'pending-message');
-  row.classList.toggle('is-delivered', !entry.error && ['sent', 'tool'].includes(entry.state));
+  const delivered = !entry.error && entry.deliveredAt !== undefined && ['sent', 'tool'].includes(entry.state);
+  row.classList.toggle('is-delivered', delivered);
   row.classList.toggle('is-delivery-error', !!entry.error || entry.state === 'failed');
   const held = routeHeld(entry);
   row.classList.toggle('is-route-held', held);
@@ -9463,7 +9491,7 @@ function inputMessageRow(entry: InputEntry, notice: boolean): HTMLElement {
   if (!visibleInputIds.has(entry.id)) row.classList.add('is-entering');
   visibleInputIds.add(entry.id);
   if (visibleInputIds.size > 100) visibleInputIds.delete(visibleInputIds.values().next().value!);
-  const status = () => entry.error ? t(entry.error) : held ? t("Sending in a moment…") : waiting === 'send-check' ? sendCheckHold(entry)! : waiting === 'slots' ? t("Waiting for a free slot (Chats working at once)") : waiting === 'paused' ? t("ChatGPT asked to slow down · waits until it says") : waiting === 'extension' ? t("Waiting for the browser extension to connect") : waiting === 'tool-call' ? t("Waiting for the running tool call to finish") : waiting === 'chatgpt-answering' ? t("Waiting for ChatGPT to finish its answer") : waiting === 'chatgpt-turn' ? t("Waiting for ChatGPT's page to end its turn") : waiting === 'chatgpt-project' ? t("Creating this project in ChatGPT…") : waiting === 'chatgpt-project-failed' ? t("This project's ChatGPT Project isn't available. Retry it from the project's menu.") : waiting === 'project-removed' ? t("This chat's project was removed from the sidebar. Add its folder again to send this message, or cancel it.") : (entry.state === 'failed' ? t("Delivery not confirmed") : entry.state === 'decision' ? t("Preparing follow-up") : entry.state === 'browser' ? t("Delivery confirmation pending") : entry.state === 'tool' ? t("Sent to the active turn · awaiting receipt") : entry.dueAt > Date.now() ? t("Scheduled {0}", [new Date(entry.dueAt).toLocaleString(currentLanguage())]) : entry.delivery === 'tool' ? t("Waiting for the next tool call") : t("Queued"));
+  const status = () => entry.error ? t(entry.error) : held ? t("Sending in a moment…") : waiting === 'send-check' ? sendCheckHold(entry)! : waiting === 'slots' ? t("Waiting for a free slot (Chats working at once)") : waiting === 'paused' ? t("ChatGPT asked to slow down · waits until it says") : waiting === 'extension' ? t("Waiting for the browser extension to connect") : waiting === 'tool-call' ? t("Waiting for the running tool call to finish") : waiting === 'chatgpt-answering' ? t("Waiting for ChatGPT to finish its answer") : waiting === 'chatgpt-turn' ? t("Waiting for ChatGPT's page to end its turn") : waiting === 'chatgpt-project' ? t("Creating this project in ChatGPT…") : waiting === 'chatgpt-project-failed' ? t("This project's ChatGPT Project isn't available. Retry it from the project's menu.") : waiting === 'project-removed' ? t("This chat's project was removed from the sidebar. Add its folder again to send this message, or cancel it.") : (entry.state === 'failed' ? t("Delivery not confirmed") : entry.state === 'decision' ? t("Preparing follow-up") : entry.state === 'browser' ? t("Delivery confirmation pending") : entry.state === 'tool' ? t("Sent to the active turn · awaiting receipt") : entry.state === 'sent' && entry.deliveredAt === undefined ? t("Delivery confirmation pending") : entry.dueAt > Date.now() ? t("Scheduled {0}", [new Date(entry.dueAt).toLocaleString(currentLanguage())]) : entry.delivery === 'tool' ? t("Waiting for the next tool call") : t("Queued"));
   const files = el('div', 'message-attachments');
   if (entry.attachments?.length) files.append(...entry.attachments.map(file => attachmentCard(file)));
   for (const image of entry.images ?? []) { const preview = document.createElement('img'); preview.src = image.dataUrl; preview.alt = image.name; files.append(preview); }
@@ -9482,8 +9510,8 @@ function inputMessageRow(entry: InputEntry, notice: boolean): HTMLElement {
   if (entry.error || entry.state === 'failed' || held || waiting) {
     ui(receipt, 'textContent', status);
   }
-  else receipt.append(icon(['sent', 'tool'].includes(entry.state) ? 'i-check' : 'i-clock'));
-  receipt.hidden = !entry.error && ['sent', 'tool'].includes(entry.state) && hasLaterModelActivity(entry.deliveredAt ?? entry.offeredAt ?? entry.createdAt);
+  else receipt.append(icon(delivered ? 'i-check' : 'i-clock'));
+  receipt.hidden = !entry.error && delivered && hasLaterModelActivity(entry.deliveredAt ?? entry.offeredAt ?? entry.createdAt);
   row.append(receipt);
   if (notice) {
     const dismiss = dockAction(() => t("Dismiss delivery notice"), 'i-x', () => {});

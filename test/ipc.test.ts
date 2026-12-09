@@ -92,6 +92,20 @@ const removeRoot = (payload: unknown): Promise<any> => handlers.get('roots:remov
 const sessionEvents = (payload: unknown): Promise<any> => handlers.get('sessions:events')!(null, payload) as Promise<any>;
 const sessionList = (): Promise<any> => handlers.get('sessions:list')!(null, undefined) as Promise<any>;
 
+it('refuses IPC from another window or a subframe, and serves the main window main frame', async () => {
+  const mainFrame = { parent: null };
+  const webContents = { send: vi.fn(), mainFrame };
+  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(), isDestroyed: () => false, webContents } as any;
+  try {
+    const list = handlers.get('sessions:list')!;
+    expect(await list({ sender: { send: vi.fn() }, senderFrame: mainFrame }, undefined)).toMatchObject({ ok: false, error: expect.stringContaining('did not come from the app window') });
+    expect(await list({ sender: webContents, senderFrame: { parent: mainFrame } }, undefined)).toMatchObject({ ok: false });
+    expect(await list({ sender: webContents, senderFrame: mainFrame }, undefined)).toMatchObject({ ok: true });
+  } finally {
+    currentWindow = null;
+  }
+});
+
 it('saves "Chats working at once" from Settings and refuses a value outside 0–10 (#1694)', async () => {
   const before = getConfig();
   try {
@@ -1950,6 +1964,17 @@ describe('Commit & PR', () => {
     expect(refused.ok).toBe(false);
     expect(refused.error).not.toBe(reached.error);
     if (change.paths) expect(refused.error).toBe('A path must stay inside the project.');
+  });
+
+  it('refuses a push request without the exact accepted commit before Git runs', async () => {
+    const wellFormed = { projectId: '6f9619ff-8b86-4d01-b42d-00cf4fc964ff', branch: 'main', commit: 'a'.repeat(40) };
+    const reached = (await handlers.get('projectCommit:push')!(null, wellFormed)) as { ok: boolean; error: string };
+    expect(reached.ok).toBe(false);
+    for (const change of [{ commit: 'abc1234' }, { commit: 'z'.repeat(40) }, { branch: '' }, { extra: true }]) {
+      const refused = (await handlers.get('projectCommit:push')!(null, { ...wellFormed, ...change })) as { ok: boolean; error: string };
+      expect(refused.ok).toBe(false);
+      expect(refused.error).not.toBe(reached.error);
+    }
   });
 
   it('tells the window the remembered choice at once, so the next Commit opens with it', async () => {

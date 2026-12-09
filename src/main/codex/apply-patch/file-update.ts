@@ -10,7 +10,7 @@
 import { ApplyPatchError } from './errors.js';
 import type { UpdateFileChunk } from './hunk.js';
 import type { ApplyPatchFileUpdateMode } from './mode.js';
-import { seekSequence } from './seek-sequence.js';
+import { AmbiguousSequenceError, seekSequence } from './seek-sequence.js';
 import { SourceFile, type Replacement } from './text-file.js';
 import { localFs, type ProjectFs } from '../../remote/project-fs.js';
 
@@ -123,6 +123,22 @@ function matchFailure(
  * the patch `chunks`. Each replacement is returned as `[startIndex, oldLength, newLines]`.
  */
 function computeReplacements(
+  originalLines: readonly string[],
+  path: string,
+  chunks: readonly UpdateFileChunk[],
+  updateFileMode: ApplyPatchFileUpdateMode
+): Replacement[] {
+  try {
+    return computeReplacementsUnchecked(originalLines, path, chunks, updateFileMode);
+  } catch (error) {
+    if (error instanceof AmbiguousSequenceError) {
+      throw ApplyPatchError.computeReplacements(`Failed to find unique expected lines in ${path}: ${error.message}`);
+    }
+    throw error;
+  }
+}
+
+function computeReplacementsUnchecked(
   originalLines: readonly string[],
   path: string,
   chunks: readonly UpdateFileChunk[],

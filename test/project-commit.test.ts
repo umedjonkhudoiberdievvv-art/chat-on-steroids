@@ -128,11 +128,34 @@ describe('commit', () => {
       expectedToken: await revision(id)
     });
     expect(result.branch).toBe('main');
-    expect(result.commit).toMatch(/^[0-9a-f]{7,}$/);
+    expect(result.commit).toMatch(/^[0-9a-f]{40,64}$/);
+    expect(result.commit).toBe(await git(root, 'rev-parse', 'HEAD'));
     expect(await git(root, 'log', '-1', '--format=%B')).toBe('Raise kept to 2\n\nAlso adds a file and removes another.');
     expect((await git(root, 'show', '--name-status', '--format=', 'HEAD')).split('\n').sort())
       .toEqual(['A\tnew file.ts', 'D\tgone.txt', 'M\tkept.ts']);
     expect(await git(root, 'status', '--porcelain')).toBe('M other.ts');
+  });
+
+  it('refuses when a chosen file changes after staging, discarding only the private index', async () => {
+    const { root, id } = await project();
+    await change(root);
+    // The person's own staging is not ours to discard with the private index.
+    await git(root, 'add', 'other.ts');
+    const token = await revision(id);
+    let mutated = false;
+    gitFault.before = async (_cwd, args) => {
+      if (!mutated && args[0] === 'add') {
+        mutated = true;
+        await fs.writeFile(path.join(root, 'kept.ts'), 'export const kept = 99;\n');
+      }
+    };
+    await expect(commitProjectChanges(id, { message: 'Changed after staging', paths: ['kept.ts'], expectedToken: token }))
+      .rejects.toThrow('The changes changed. Review them again before committing.');
+    expect(mutated).toBe(true);
+    expect(await git(root, 'log', '-1', '--format=%s')).toBe('baseline');
+    expect(await fs.readFile(path.join(root, 'kept.ts'), 'utf8')).toBe('export const kept = 99;\n');
+    expect(await git(root, 'diff', '--cached', '--name-only')).toBe('other.ts');
+    await expect(fs.access(path.join(root, '.git', 'index.lock'))).rejects.toThrow();
   });
 
   it('still reads same-tick changed bytes when copying the index for a commit', async () => {
@@ -840,12 +863,32 @@ describe('push', () => {
   it('pushes a new branch and tracks it, then pushes plainly', async () => {
     const { root, id, origin } = await project();
     await change(root);
-    await commitProjectChanges(id, { message: 'Raise kept', paths: ['kept.ts'], newBranch: 'raise-kept', expectedToken: await revision(id) });
-    await expect(pushProject(id)).resolves.toEqual({ branch: 'raise-kept', remote: 'origin', tracking: true });
+    const made = await commitProjectChanges(id, { message: 'Raise kept', paths: ['kept.ts'], newBranch: 'raise-kept', expectedToken: await revision(id) });
+    await expect(pushProject(id, made)).resolves.toEqual({ branch: 'raise-kept', remote: 'origin', tracking: true });
     expect(await git(origin, 'log', '-1', '--format=%s', 'raise-kept')).toBe('Raise kept');
     expect(await git(root, 'rev-parse', '--abbrev-ref', '@{upstream}')).toBe('origin/raise-kept');
-    await commitProjectChanges(id, { message: 'Other', paths: ['other.ts'], expectedToken: await revision(id) });
-    await expect(pushProject(id)).resolves.toEqual({ branch: 'raise-kept', remote: 'origin', tracking: false });
+    const next = await commitProjectChanges(id, { message: 'Other', paths: ['other.ts'], expectedToken: await revision(id) });
+    await expect(pushProject(id, next)).resolves.toEqual({ branch: 'raise-kept', remote: 'origin', tracking: false });
+  });
+
+  it('refuses to push an accepted commit the branch has since moved past, and pushes nothing', async () => {
+    const { root, id, origin } = await project();
+    await change(root);
+    const made = await commitProjectChanges(id, { message: 'Mine', paths: ['kept.ts'], expectedToken: await revision(id) });
+    await fs.writeFile(path.join(root, 'other.ts'), 'export const other = 9;\n');
+    await git(root, '-c', 'user.email=t@example.com', '-c', 'user.name=T', 'commit', '-am', 'later local commit');
+    const originBefore = await git(origin, 'rev-parse', 'main');
+    await expect(pushProject(id, made)).rejects.toThrow('The branch changed since that commit');
+    expect(await git(origin, 'rev-parse', 'main')).toBe(originBefore);
+  });
+
+  it('refuses to push when the accepted branch is no longer checked out', async () => {
+    const { root, id, origin } = await project();
+    await change(root);
+    const made = await commitProjectChanges(id, { message: 'Mine', paths: ['kept.ts'], expectedToken: await revision(id) });
+    await git(root, 'switch', '-c', 'elsewhere');
+    await expect(pushProject(id, made)).rejects.toThrow('The branch changed since that commit');
+    await expect(git(origin, 'show-ref', '--verify', 'refs/heads/elsewhere')).rejects.toThrow();
   });
 
   it('pushes a branch that tracks origin/main to its own name, never into main', async () => {
@@ -855,10 +898,10 @@ describe('push', () => {
     await git(root, 'switch', '-c', 'feature', 'origin/main');
     const mainBefore = await git(origin, 'rev-parse', 'main');
     await change(root);
-    await commitProjectChanges(id, { message: 'Feature work', paths: ['kept.ts'], expectedToken: await revision(id) });
+    const made = await commitProjectChanges(id, { message: 'Feature work', paths: ['kept.ts'], expectedToken: await revision(id) });
     for (const pushDefault of ['simple', 'upstream']) {
       await git(root, 'config', 'push.default', pushDefault);
-      await expect(pushProject(id)).resolves.toMatchObject({ branch: 'feature', remote: 'origin' });
+      await expect(pushProject(id, made)).resolves.toMatchObject({ branch: 'feature', remote: 'origin' });
       expect(await git(origin, 'log', '-1', '--format=%s', 'feature')).toBe('Feature work');
       expect(await git(origin, 'rev-parse', 'main')).toBe(mainBefore);
     }
@@ -872,8 +915,8 @@ describe('push', () => {
     await git(clone, '-c', 'user.email=t@example.com', '-c', 'user.name=T', 'commit', '-am', 'elsewhere');
     await git(clone, 'push');
     await change(root);
-    await commitProjectChanges(id, { message: 'Mine', paths: ['other.ts'], expectedToken: await revision(id) });
-    await expect(pushProject(id)).rejects.toThrow('The remote has commits this branch does not have. Pull them first, then push again.');
+    const made = await commitProjectChanges(id, { message: 'Mine', paths: ['other.ts'], expectedToken: await revision(id) });
+    await expect(pushProject(id, made)).rejects.toThrow('The remote has commits this branch does not have. Pull them first, then push again.');
   });
 
   it.skipIf(process.platform === 'win32')('never lets ssh wait for a typed answer, unless the person set their own ssh command', async () => {
@@ -885,12 +928,13 @@ describe('push', () => {
     await git(root, 'remote', 'set-url', 'origin', 'ssh://git@example.invalid/app.git');
     const previous = process.env['PATH'];
     process.env['PATH'] = `${bin}${path.delimiter}${previous}`;
+    const accepted = { branch: 'main', commit: await git(root, 'rev-parse', 'HEAD') };
     try {
-      await expect(pushProject(id)).rejects.toThrow();
+      await expect(pushProject(id, accepted)).rejects.toThrow();
       expect(await fs.readFile(record, 'utf8')).toContain('BatchMode=yes');
       await fs.rm(record);
       await git(root, 'config', 'core.sshCommand', `${path.join(bin, 'ssh')} -o Mine=yes`);
-      await expect(pushProject(id)).rejects.toThrow();
+      await expect(pushProject(id, accepted)).rejects.toThrow();
       const used = await fs.readFile(record, 'utf8');
       expect(used).toContain('Mine=yes');
       expect(used).not.toContain('BatchMode=yes');
@@ -900,8 +944,8 @@ describe('push', () => {
   it('says when there is nowhere to push', async () => {
     const { root, id } = await project({ origin: false });
     await change(root);
-    await commitProjectChanges(id, { message: 'x', paths: ['kept.ts'], expectedToken: await revision(id) });
-    await expect(pushProject(id)).rejects.toThrow('This repository has no remote to push to.');
+    const made = await commitProjectChanges(id, { message: 'x', paths: ['kept.ts'], expectedToken: await revision(id) });
+    await expect(pushProject(id, made)).rejects.toThrow('This repository has no remote to push to.');
   });
 });
 

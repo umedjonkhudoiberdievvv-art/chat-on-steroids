@@ -4,6 +4,7 @@ import { normalizeEnvironment, deleteEnvValue } from './env.js';
 import { getProject, projectWorkspace } from './projects.js';
 import { remoteIdentity, remoteLoginShell, sshArgs, sshProgram } from './remote/ssh.js';
 import { getConfig, effectiveCapabilities } from './config.js';
+import { terminateProcessTree } from './exec.js';
 import type { WorkspaceTerminalEvent, WorkspaceTerminalInfo } from '../shared/workspace-terminal.js';
 
 type Entry = { projectId: string | null; cwd: string; remote?: string; pty: IPty; unacked: number; paused: boolean; exited: Promise<void> };
@@ -98,6 +99,10 @@ export class WorkspaceTerminals {
     owedExits.add(entry.exited);
     void entry.exited.then(() => owedExits.delete(entry.exited));
     try { entry.pty.kill(); } catch { /* Already exited. */ }
+    // node-pty's kill alone can leave the shell's children behind (and is only queued
+    // until ConPTY is ready); once the handle names a pid, the tree kill is the
+    // authority. The owed-exit wait above still covers the queued-kill window.
+    if (entry.pty.pid > 0) void terminateProcessTree(entry.pty.pid, true).catch(() => undefined);
   }
   dispose(): void { this.pending.clear(); for (const id of this.entries.keys()) this.close(id); }
 }

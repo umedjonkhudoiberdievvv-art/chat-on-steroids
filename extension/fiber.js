@@ -3347,6 +3347,9 @@
   const listener = (event) => {
     // Only this window, only our own request shape. Anything else is not ours to answer.
     if (event.source !== window) return;
+    // Same-window is not enough: a page script can postMessage its own window too. Only a
+    // message stamped with this document's own origin may ask for a scan.
+    if (event.origin !== location.origin) return;
     const data = event.data;
     if (!data || typeof data !== 'object' || ![ASK, 'clf-picker-ask', 'clf-plugin-ask', 'clf-branch-ask', 'clf-edit-ask', 'clf-rename-account-ask'].includes(data.source)) return;
     const nonce = typeof data.nonce === 'string' ? data.nonce.slice(0, 64) : '';

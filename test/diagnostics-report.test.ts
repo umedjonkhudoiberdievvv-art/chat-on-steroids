@@ -125,6 +125,16 @@ describe('the diagnostics report', () => {
     expect(lines).toEqual(['ui.theme: dark', 'ui.followOutput: true']);
   });
 
+  it('never reports ntfy publishing topics or server addresses', () => {
+    const lines = reportableSettings({ ui: { phonePush: {
+      enabled: true,
+      finishedAfterMinutes: 5,
+      ntfy: { topic: 'cos-private-publishing-topic', server: 'ntfy.sh' },
+    } } });
+    expect(lines).toEqual(['ui.phonePush.enabled: true', 'ui.phonePush.finishedAfterMinutes: 5']);
+    expect(lines.join('\n')).not.toMatch(/cos-private-publishing-topic|ntfy\.sh/);
+  });
+
   // #1312: "7 GB with only 3 workers" could not be answered from the report: it did not say what
   // the memory was in. Numbers only, so nothing personal can be in it.
   it('says where the memory is: ChatGPT pages, the app window, and the rest', () => {

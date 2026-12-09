@@ -881,7 +881,7 @@ function loadWorker(options: {
       }
       return new Promise((resolve, reject) => {
         try {
-          const keep = listener!(message, { tab: { id: tabId }, documentId, frameId: 0, url: senderUrl }, resolve);
+          const keep = listener!(message, { id: chrome.runtime.id, tab: { id: tabId }, documentId, frameId: 0, url: senderUrl }, resolve);
           if (keep !== true) reject(new Error('listener did not keep the response channel open'));
         } catch (err) {
           reject(err);
@@ -1097,7 +1097,7 @@ describe('popup-only ChatGPT session transfer', () => {
   });
   it('rejects content-script requests and denied permission before reading cookies', async () => {
     const { worker, cookies } = fixture(false);
-    expect(await worker.send({ type: 'cos_sign_in_transfer', id })).toEqual({ ok: false, error: 'forbidden_transfer' });
+    expect(await worker.send({ type: 'cos_sign_in_transfer', id })).toEqual({ ok: false, error: 'popup_only_refused' });
     expect(await worker.sendPopup({ type: 'cos_sign_in_transfer', id })).toEqual({ ok: false, error: 'permission_denied' });
     expect(cookies.getAllCookieStores).not.toHaveBeenCalled();
     expect(cookies.getAll).not.toHaveBeenCalled();
@@ -6268,7 +6268,10 @@ describe('extension connection', () => {
     await worker.send({ type: 'status' });
     expect(server.tokens).toBe(1);
 
-    await worker.send({ type: 'unpair' });
+    // A content document cannot disconnect the browser; only the popup can.
+    expect(await worker.send({ type: 'unpair' })).toEqual({ ok: false, error: 'popup_only_refused' });
+    expect(local.data.disconnected).not.toBe(true);
+    await worker.sendPopup({ type: 'unpair' });
     expect(local.data.disconnected).toBe(true);
 
     // The two things that used to undo it: the next poll from a tab, and opening the
@@ -6369,7 +6372,7 @@ describe('extension connection', () => {
     // after that request has already left, even if the old /pair answer arrives afterwards.
     const connecting = worker.send({ type: 'status' });
     await started;
-    expect(await worker.send({ type: 'unpair' })).toMatchObject({ ok: true });
+    expect(await worker.sendPopup({ type: 'unpair' })).toMatchObject({ ok: true });
     expect(local.data.disconnected).toBe(true);
     releasePair();
     await connecting;
@@ -6385,7 +6388,7 @@ describe('extension connection', () => {
     const local = new FakeStorageArea();
     const first = loadWorker({ local, session: new FakeStorageArea(), fetch: server.fetch });
     await first.send({ type: 'status' });
-    await first.send({ type: 'unpair' });
+    await first.sendPopup({ type: 'unpair' });
 
     const second = loadWorker({ local, session: new FakeStorageArea(), fetch: server.fetch });
     expect((await second.send({ type: 'status' })).disconnected).toBe(true);
@@ -6402,9 +6405,9 @@ describe('extension connection', () => {
     const local = new FakeStorageArea();
     const worker = loadWorker({ local, session: new FakeStorageArea(), fetch });
     await worker.send({ type: 'status' });
-    await worker.send({ type: 'unpair' });
+    await worker.sendPopup({ type: 'unpair' });
 
-    expect(await worker.send({ type: 'pair' })).toMatchObject({ ok: true });
+    expect(await worker.sendPopup({ type: 'pair' })).toMatchObject({ ok: true });
     const status = await worker.send({ type: 'status' });
     expect(status.paired).toBe(true);
     expect(status.disconnected).toBe(false);
@@ -6419,7 +6422,7 @@ describe('extension connection', () => {
     await worker.send({ type: 'bind', conversationId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' }, 12);
     worker.tabsQuery.mockResolvedValueOnce([{ id: 12 }, { id: 13 }]);
 
-    const result = await worker.send({ type: 'overwriteNow' });
+    const result = await worker.sendPopup({ type: 'overwriteNow' });
 
     expect(result).toMatchObject({ ok: true, tabs: 3, attempted: 3 });
     expect(worker.tabsSendMessage).toHaveBeenCalledTimes(3);

@@ -69,6 +69,7 @@ it('commits only the chosen files, then asks before pushing, and pushes on reque
   expect($('commitStepAction').textContent).toBe('Push');
   expect($('commitNotNow').hidden).toBe(false);
   $('commitStepAction').click(); await settle();
+  expect(api.pushProject).toHaveBeenCalledWith('p1', { branch: 'fix-stop', commit: 'abc1234' });
   expect(steps()).toEqual(['is-done: Committed 1 file as abc1234 on fix-stop', 'is-done: Pushed fix-stop to origin']);
   expect($('commitStepAction').hidden).toBe(true);
   expect($('commitDoneClose').hidden).toBe(false);

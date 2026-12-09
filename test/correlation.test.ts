@@ -258,10 +258,11 @@ describe('request correlation ownership', () => {
   it('saves a same-owner re-sighting in a batch, but a new owner at once, and a quit saves both', async () => {
     const dir = await mkdtemp(path.join(tmpdir(), 'clf-correlation-'));
     const file = path.join(dir, 'state', 'request-correlations.json');
-    const writes = () => writeFile.mock.calls.filter(([target]) => String(target).includes('request-correlations')).length;
-    const writeFile = vi.spyOn(fs, 'writeFile');
-    // A save is complete once its rename has landed (a count of writeFile calls alone can be read before that on a slow disk).
+    // A save is complete once its rename has landed; durable writes go through a file
+    // handle now, so counting writeFile paths would miss them.
     let renamed = 0;
+    const writes = () => renamed;
+    const writeFile = vi.spyOn(fs, 'writeFile');
     const realRename = fs.rename.bind(fs);
     const rename = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
       await realRename(from, to);

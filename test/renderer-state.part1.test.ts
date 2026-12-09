@@ -1971,12 +1971,17 @@ it('keeps a quick Disconnecting on screen long enough to read, then shows the re
   const doc = mounted.window.document;
   const title = () => doc.getElementById('connectionPopoverTitle')!.textContent;
   mounted.push({ ...mounted.state, status: { ...mounted.state.status, state: 'connected' } });
+  // The hold is measured against the wall clock (1.1 s). A loaded suite can spend that long
+  // between the push below and the assertion, so freeze time while proving the hold, then
+  // let the real timer run.
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
   mounted.push({ ...mounted.state, status: { ...mounted.state.status, state: 'disconnecting' } });
   expect(title()).toBe('Disconnecting');
   // Over in a blink: the window still says Disconnecting for a moment.
   mounted.push({ ...mounted.state, status: { ...mounted.state.status, state: 'disconnected' } });
   expect(title()).toBe('Disconnecting');
-  await waitFor(() => expect(title()).toBe('Not connected'), { timeout: 2500 });
+  clock.mockRestore();
+  await waitFor(() => expect(title()).toBe('Not connected'));
   expect(doc.getElementById('sidebarConnectionLabel')!.textContent).toBe('Connect');
 });
 

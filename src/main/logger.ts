@@ -15,7 +15,7 @@
  * process, and they were the only record of what the bridge decided and why.
  */
 
-import { promises as fs, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, promises as fs, statSync, writeFileSync } from 'node:fs';
 import type { LogEntry } from '../shared/types.js';
 import { currentAgent } from './mcp/call-context.js';
 
@@ -63,6 +63,7 @@ export function initLogFile(file: string): void {
   let bytes = 0;
   try {
     bytes = statSync(file).size;
+    if (process.platform !== 'win32') chmodSync(file, 0o600);
   } catch { /* A first run has no log yet. */ }
   if (mirror?.retry) clearTimeout(mirror.retry);
   mirror = { file, bytes, pending: [], pendingBytes: 0, dropped: 0, work: null, error: null, failures: 0, retry: null, cutWrites: 0, rotationNoted: false };
@@ -140,7 +141,7 @@ function startWriter(state: FileMirror): void {
         }
         const before = state.bytes;
         try {
-          await fs.appendFile(state.file, text, 'utf8');
+          await fs.appendFile(state.file, text, { encoding: 'utf8', mode: 0o600 });
         } catch (error) {
           // A rejected append may still have written some or all of the batch. Measure, never guess.
           const now = await fileSize(state.file);
@@ -224,7 +225,7 @@ function writeCrashSnapshot(state: FileMirror, reason: string): void {
     bytes += size;
   }
   try {
-    writeFileSync(`${state.file}.crash`, lines.join(''), 'utf8');
+    writeFileSync(`${state.file}.crash`, lines.join(''), { encoding: 'utf8', mode: 0o600 });
   } catch { /* The reporting channel cannot report its own storage failure. */ }
 }
 

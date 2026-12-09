@@ -1573,7 +1573,9 @@ async function settleToolInputFromFinal(row: InputEntry): Promise<InputEntry> {
   const final = await readCompletedFinal(row.sessionId, row.conversationId, call.turnId);
   if (!final || final.completedAt <= row.offeredAt || final.contentSeq <= call.seq ||
       inFlightToolCalls(row.conversationId) > 0) return row;
-  return { ...row, state: 'sent', toolTurnId: call.turnId, messageId: `input:${row.id}`, deliveredAt: final.completedAt, historyRecorded: false };
+  // The exact final proves the handout was consumed; the handout time is the delivery time,
+  // not the later final that merely proves it (#2437).
+  return { ...row, state: 'sent', toolTurnId: call.turnId, messageId: `input:${row.id}`, deliveredAt: row.offeredAt!, historyRecorded: false };
 }
 
 /** Editing is possible only before handout. Recovery shares delivery custody,
@@ -2444,8 +2446,10 @@ export async function ownUnsentTexts(conversationId: string, exceptId: string, n
       // listed is a Send the page clicked and could not prove: it left its own text in the composer, and no
       // later message could replace it (#2391). That text is still exactly the app's own, so replacing it
       // loses nothing; a Send that did go out would have emptied the composer.
+      // Every terminal, undelivered claim may have left its own text in the composer, not just the
+      // one error string used for an unconfirmed click. A delivered text is never found there, so
+      // recognizing the app's exact bytes cannot replace anything the person wrote (#2391).
       row.requiresAuthorization === true && row.offeredAt !== undefined && row.deliveredAt === undefined &&
-      (row.sendAuthorizedAt === undefined || row.error === UNCONFIRMED_SEND) &&
       !row.companionInputId && !companions.has(row.id) &&
       !row.images?.length && !row.attachments?.length && now - row.createdAt < OWN_UNSENT_MS)
     .sort((a, b) => b.createdAt - a.createdAt)

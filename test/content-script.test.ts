@@ -14302,10 +14302,38 @@ describe('evidence from the page context', () => {
     await word({ wanted: true });
     expect(live.hook.recoverConversationLoad(start + 80_000)).toBe(true);
     expect(clicks).toBe(1);
-    // An older app says nothing: the page's own rule, as before (next press after 5 + 15 s).
+    // The word stops coming: this app has spoken for this chat, so its silence is not an older
+    // app's — no press until a fresh word says otherwise (#2364).
     await word(null);
-    expect(live.hook.recoverConversationLoad(start + 101_000)).toBe(true);
-    expect(clicks).toBe(2);
+    expect(live.hook.recoverConversationLoad(start + 101_000)).toBe(false);
+    expect(clicks).toBe(1);
+  });
+
+  // #2364: once the app has given its word for a chat, a stale or vanished word must not press
+  // Retry again — each press is another history request the app never asked for.
+  it("holds history Retry when the app's word goes stale or stops coming", async () => {
+    live = await harness();
+    let clicks = 0;
+    const retry = live.document.createElement('button');
+    retry.addEventListener('click', () => { clicks++; });
+    (live.window as any).CLF_DOM.conversationLoadFailure = () => retry;
+    const word = async (historyRetry: unknown) => {
+      live!.reply.set('activity', () => ({ ok: true, data: { stream: [], entries: [], pendingTools: 0, ...(historyRetry ? { historyRetry } : {}) } }));
+      await live!.hook.pullActivity();
+    };
+    const start = live.window.Date.now();
+    await word({ wanted: true });
+    expect(live.hook.recoverConversationLoad(start)).toBe(false);
+    expect(live.hook.recoverConversationLoad(start + 25_000)).toBe(true);
+    expect(clicks).toBe(1);
+    // A reply without the word, once the page's own wait is over: held, not an older app.
+    await word(null);
+    expect(live.hook.recoverConversationLoad(start + 50_000)).toBe(false);
+    expect(clicks).toBe(1);
+    // A fresh word, then silence past its two-minute freshness: held again.
+    await word({ wanted: true });
+    expect(live.hook.recoverConversationLoad(start + 130_000)).toBe(false);
+    expect(clicks).toBe(1);
   });
 
   // CodeRabbit on #2080: the word belongs to one chat, is awaited once, and a Stop revokes it.

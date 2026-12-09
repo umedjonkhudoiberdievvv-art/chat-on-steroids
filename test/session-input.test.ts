@@ -2972,7 +2972,7 @@ describe('edit and resubmit (#365)', () => {
 
 // #1922: which of the app's own messages a page may replace when it finds one left in the composer.
 describe('own messages that never reached Send', () => {
-  it('lists only claimed, never-authorized, attachment-free messages of that chat from the last day, newest first', async () => {
+  it('lists only claimed, terminal, undelivered, attachment-free messages of that chat from the last day, newest first', async () => {
     const base = { sessionId, mode: 'auto' as const, dueAt: 0, model: null, reasoningEffort: null, owner: null, conversationId: 'conversation-a', offeredAt: now, requiresAuthorization: true };
     const row = (text: string, extra: Partial<InputEntry> = {}): InputEntry =>
       ({ ...base, id: randomUUID(), text, state: 'cancelled', createdAt: now - 1_000, ...extra } as InputEntry);
@@ -2985,7 +2985,13 @@ describe('own messages that never reached Send', () => {
       row('other chat', { conversationId: 'conversation-b' }),
       row('with an image', { images: [{ name: 'a.webp', dataUrl: 'data:image/webp;base64,AAAA' }] }),
       row('yesterday', { createdAt: now - 25 * 60 * 60_000 }),
-      // An older saved claim that never needed Send authorization may have been sent.
+      // #2391 residual paths: an authorized claim the user cancelled, a second Send the page did
+      // not take, and a generic page failure all leave the app's text in the composer. Each is
+      // terminal, offered and undelivered, so each is listed — a text that did go out is never
+      // found in the composer, which is what makes listing it safe.
+      row('cancelled after it was authorized', { sendAuthorizedAt: now - 5, error: 'Cancelled locally. Delivery to ChatGPT is unconfirmed; the message may already have been sent.' }),
+      row('second click the page did not take', { state: 'failed', sendAuthorizedAt: now - 5, error: 'Not sent: ChatGPT did not accept the message.' }),
+      row('generic page failure after authorization', { state: 'failed', sendAuthorizedAt: now - 5, error: 'Composer unavailable' }),
       row('old claim without authorization', { requiresAuthorization: undefined }),
       // A message and its companion went out as one text: neither alone is listed.
       row('combined root', { companionInputId: '00000000-0000-4000-8000-000000000001' }),
@@ -2993,9 +2999,11 @@ describe('own messages that never reached Send', () => {
     ];
     await writeDurableNow('session-input', rows);
     resetInputForTests();
-    expect(await ownUnsentTexts('conversation-a', 'someone-else', now)).toEqual(['frozen delivery text', 'withdrawn continue']);
+    expect(await ownUnsentTexts('conversation-a', 'someone-else', now)).toEqual(
+      ['frozen delivery text', 'withdrawn continue', 'authorized, then lost', 'cancelled after it was authorized', 'second click the page did not take']);
     // A message is never its own leftover.
-    expect(await ownUnsentTexts('conversation-a', rows[0]!.id, now)).toEqual(['frozen delivery text']);
+    expect(await ownUnsentTexts('conversation-a', rows[0]!.id, now)).toEqual(
+      ['frozen delivery text', 'authorized, then lost', 'cancelled after it was authorized', 'second click the page did not take', 'generic page failure after authorization']);
   });
 
   // #2391: a Send the page clicked and could not prove left the app's own text in the composer, and every
@@ -3006,7 +3014,8 @@ describe('own messages that never reached Send', () => {
     const row = (text: string, extra: Partial<InputEntry> = {}): InputEntry => ({ ...base, id: randomUUID(), text, ...extra } as InputEntry);
     await writeDurableNow('session-input', [
       row('clicked, receipt never came', { error: unconfirmed }),
-      // Authorized, but nothing says the page lost its receipt: it may have been sent and answered.
+      // Authorized, then lost without that report: terminal and undelivered, and a text that went
+      // out is never found in the composer — listed like the rest (#2391 residual paths).
       row('clicked, then lost without that report'),
       row('clicked, then confirmed late', { error: unconfirmed, deliveredAt: now }),
       row('clicked, with an image', { error: unconfirmed, images: [{ name: 'a.webp', dataUrl: 'data:image/webp;base64,AAAA' }] }),
@@ -3015,7 +3024,8 @@ describe('own messages that never reached Send', () => {
       row('clicked, but never authorized to need it', { error: unconfirmed, requiresAuthorization: undefined })
     ]);
     resetInputForTests();
-    expect(await ownUnsentTexts('conversation-a', 'someone-else', now)).toEqual(['clicked, receipt never came']);
+    expect(await ownUnsentTexts('conversation-a', 'someone-else', now)).toEqual(
+      ['clicked, receipt never came', 'clicked, then lost without that report']);
   });
 });
 

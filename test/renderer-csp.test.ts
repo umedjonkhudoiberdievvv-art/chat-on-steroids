@@ -21,6 +21,11 @@ describe('isolated static ChatGPT illustration policy', () => {
     scan(new URL('../src/main/', import.meta.url));
     expect(registrations).toEqual(['index.ts']);
   });
+  it('ships the same policy as a meta fallback in the main window page', () => {
+    const html = readFileSync(new URL('../src/renderer/index.html', import.meta.url), 'utf8');
+    expect(html).toContain(`http-equiv="Content-Security-Policy" content="${RENDERER_CONTENT_SECURITY_POLICY}"`);
+  });
+
   it('allows only the first-party image origin, not remote scripts, frames, network calls or wildcard hosts', () => {
     const directives = new Map(RENDERER_CONTENT_SECURITY_POLICY.split(';').map(part => {
       const [key, ...values] = part.trim().split(/\s+/);

@@ -13,6 +13,21 @@ vi.mock('node:child_process', async importOriginal => ({
   ...await importOriginal<typeof import('node:child_process')>(), spawn: vi.fn()
 }));
 
+// A launched child can still hold a handle briefly after close, and Windows then refuses
+// the rmdir with EBUSY. Retry instead of failing an unrelated assertion in cleanup.
+const removeDirectory = async (target: string) => {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await rm(target, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (attempt >= 10 || (code !== 'EBUSY' && code !== 'EPERM' && code !== 'ENOTEMPTY')) throw error;
+      await new Promise(resolve => setTimeout(resolve, attempt * 100));
+    }
+  }
+};
+
 describe.runIf(process.platform === 'win32')('Windows Codex runtime launch boundary', () => {
   let directory: string;
   let script: string;
@@ -41,7 +56,7 @@ describe.runIf(process.platform === 'win32')('Windows Codex runtime launch bound
     vi.restoreAllMocks();
     vi.clearAllMocks();
     vi.unstubAllEnvs();
-    if (directory) await rm(directory, { recursive: true, force: true });
+    if (directory) await removeDirectory(directory);
   });
 
   it('runs the npm JavaScript entry in Node mode without a shell or parent-environment mutation', async () => {
@@ -138,7 +153,7 @@ describe('Codex runtime environment', () => {
   });
   afterEach(async () => {
     vi.restoreAllMocks(); vi.clearAllMocks(); vi.unstubAllEnvs();
-    if (directory) await rm(directory, { recursive: true, force: true });
+    if (directory) await removeDirectory(directory);
   });
 
   it('never hands connector or tunnel secrets to whatever codex is first on PATH', async () => {

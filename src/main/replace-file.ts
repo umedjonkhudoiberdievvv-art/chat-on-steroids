@@ -1,6 +1,7 @@
 import { promises as fs } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { logWarn } from './logger.js';
+import { publishFileDurably } from './durable.js';
 
 /**
  * Writes `text` to a file the person chose in a save dialog. A chosen symlink is written through to
@@ -35,9 +36,7 @@ export async function replaceFile(chosen: string, text: string, label: string): 
   try {
     // Created with that mode, so a private file's new text is never readable to others; the chmod
     // then restores any bits the umask stripped, such as the execute bit.
-    await fs.writeFile(temporary, text, { encoding: 'utf8', mode: mode ?? 0o666 });
-    if (mode !== undefined) await fs.chmod(temporary, mode);
-    await fs.rename(temporary, destination);
+    await publishFileDurably(temporary, destination, text, { mode: mode ?? 0o666, restoreMode: mode });
   } catch (error) {
     logWarn(`${label}: refused, the file could not be written or replaced (${(error as NodeJS.ErrnoException).code ?? 'unknown error'})`);
     // Best effort: on Windows an antivirus scan or indexer can hold the temporary file, and that

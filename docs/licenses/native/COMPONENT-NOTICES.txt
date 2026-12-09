@@ -194116,10 +194116,10 @@ Source: https://github.com/lovell/sharp-libvips/archive/6e5971d333377743163edc3a
 
 
 ================================================================================
-sharp-source@0.35.4@7f1a0a22cc285fe180766f4935d50b55af6e8432
-Source: https://github.com/lovell/sharp/archive/7f1a0a22cc285fe180766f4935d50b55af6e8432.tar.gz
+sharp-source@0.35.6@7fc8ce09e7ec0f57555ab6dec4f47a0a85a4dea7
+Source: https://github.com/lovell/sharp/archive/7fc8ce09e7ec0f57555ab6dec4f47a0a85a4dea7.tar.gz
 
---- sharp-7f1a0a22cc285fe180766f4935d50b55af6e8432/LICENSE ---
+--- sharp-7fc8ce09e7ec0f57555ab6dec4f47a0a85a4dea7/LICENSE ---
 Apache License
 Version 2.0, January 2004
 http://www.apache.org/licenses/

@@ -100,6 +100,7 @@ import {
   goalDraftBusy,
   goalArmedFor,
   GOAL_HOLD_TOOLS,
+  GOAL_REPLY_TTL_MS,
   goalObjectiveFor,
   goalPendingReplyFor,
   goalReplySourceTurn,
@@ -1770,6 +1771,15 @@ function originOf(req: http.IncomingMessage): {
   return { ok: false, origin: null };
 }
 
+/** The bridge is a loopback server: a non-loopback Host is a rebinding shape, never our caller. */
+function hostAllowed(req: http.IncomingMessage): boolean {
+  const host = req.headers.host;
+  if (typeof host !== 'string' || host === '') return true;
+  const hostname = host.startsWith('[') ? host.slice(1, host.indexOf(']')) : host.split(':')[0]!;
+  const name = hostname.toLowerCase();
+  return name === '127.0.0.1' || name === 'localhost' || name === '::1';
+}
+
 function safeEqual(a: string, b: string): boolean {
   const bufA = Buffer.from(a, 'utf8');
   const bufB = Buffer.from(b, 'utf8');
@@ -2932,6 +2942,14 @@ export async function endOwnWorkAfterStop(sessionId: string, expectedTurnId: str
   changed();
   return { ended: ended.length > 0, resumeGoesOn };
 }
+/** A live recorder entry still holding this exact turn. A detached page deletes its entry
+ * (recorder.ts), so presence — not observation freshness — is the held-page evidence: a
+ * wedged page that stopped reporting still holds its turn and must be offered Stop. */
+function livePageHoldsTurn(sessionId: string, conversationId: string, turnId: string): boolean {
+  const live = liveConversations().find(row => row.sessionId === sessionId && row.conversationId === conversationId);
+  return !!live && live.activeTurnId === turnId;
+}
+
 /**
  * Whether the record's open turn is one nobody can end: it is not running, no page holds it, no tool call of it
  * runs, no Stop is already queued for it, and no browser reports the chat open.
@@ -2940,9 +2958,14 @@ async function turnNoPageHolds(sessionId: string, conversationId: string, turnId
   if (!turnId) return false;
   const session = await getSession(sessionId);
   if (session?.conversationId !== conversationId || session.activeTurnId !== turnId || await conversationWasSuperseded(conversationId)) return false;
-  if (chatHolders(conversationId).length > 0 || runningToolCalls(conversationId) > 0) return false;
+  if (runningToolCalls(conversationId) > 0) return false;
+  // A holder browser that merely polls says a tab exists; only the recorder's live entry
+  // holding this turn proves a page holds it. A dead page under a live browser (its entry
+  // detached, or never created for this turn) must not strand the turn (#2284).
+  if (chatHolders(conversationId).length > 0 && livePageHoldsTurn(sessionId, conversationId, turnId)) return false;
   if (commands.some(entry => entry.spec.type === 'stop' && entry.spec.sessionId === sessionId && entry.spec.turnId === turnId)) return false;
-  return await stoppableTurn(sessionId) === null;
+  const stoppable = await stoppableTurn(sessionId);
+  return stoppable === null || (stoppable === turnId && !livePageHoldsTurn(sessionId, conversationId, turnId));
 }
 export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
   /** `from` names who sent a person's Stop (the app or the control API), for the log (#1882). */
@@ -2960,7 +2983,7 @@ export async function stopSessionTurn(sessionId: string, expectedTurnId: string,
     // asked to stop anything, and nothing else would ever end it (#2284). The person's Stop ends it in the record.
     const before = await sessionControlsFor(sessionId);
     if (await endUnreachableTurn(sessionId, id, expectedTurnId, 'the person stopped this turn; no browser page held the chat',
-        () => chatHolders(id).length === 0 && runningToolCalls(id) === 0)) {
+        () => !livePageHoldsTurn(sessionId, id, expectedTurnId) && runningToolCalls(id) === 0)) {
       await endOwnWorkAfterStop(sessionId, expectedTurnId, before, options.from ?? 'the app');
       logInfo(`bridge: Stop for turn ${expectedTurnId} in ${id} ended it in the record: no browser page held the chat`);
       changed();
@@ -3058,7 +3081,7 @@ async function endTurnOfGivenUpStop(spec: Extract<CommandSpec, { type: 'stop' }>
     }
     const before = await sessionControlsFor(spec.sessionId);
     if (!await endUnreachableTurn(spec.sessionId, spec.conversationId, spec.turnId, 'the person stopped this turn; the Stop was given up and no browser page held the chat',
-        () => chatHolders(spec.conversationId).length === 0 && runningToolCalls(spec.conversationId) === 0)) {
+        () => !livePageHoldsTurn(spec.sessionId, spec.conversationId, spec.turnId) && runningToolCalls(spec.conversationId) === 0)) {
       logInfo(`bridge: the given-up Stop for turn ${spec.turnId} in ${spec.conversationId} did not end it: a browser reported the chat, the turn moved on or the session changed while it was being ended`);
       return;
     }
@@ -3409,8 +3432,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   const route = url.pathname;
 
   if (req.method === 'OPTIONS') {
-    // A preflight always carries an Origin, so a missing one here is not our extension.
-    if (!origin) return json(res, 403, { error: 'forbidden_origin' }, null);
+    // A preflight always carries an Origin, so a missing one here is not our extension. A web
+    // page's origin is refused too, never echoed with the private-network allowance.
+    if (!origin || !originAllowed || !hostAllowed(req)) return json(res, 403, { error: 'forbidden_origin' }, null);
     res.writeHead(204, {
       'access-control-allow-origin': origin,
       'access-control-allow-headers': 'authorization, content-type, x-extension-version, x-extension-protocol, x-extension-build, x-extension-browser, x-extension-host, x-extension-engine',
@@ -3423,6 +3447,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     return;
   }
 
+  if (!hostAllowed(req)) return json(res, 403, { error: 'forbidden_host' }, null);
   if (!originAllowed) return json(res, 403, { error: 'forbidden_origin' }, null);
 
   noteExtensionVersion(req);
@@ -8863,7 +8888,10 @@ async function goalWaitFor(conversationId: string, sessionId: string, now = Date
   const grant = activeUntil.get(conversationId);
   if (grant?.sessionId === sessionId && grant.mcpBacked && !grant.thinkingFailed && grant.until > now)
     return { reason: 'quiet', until: grant.until };
-  return { reason: 'settling' };
+  // Settling is bounded by the obligation itself: the next scheduled pickup, or the ledger
+  // expiry after which this reply can no longer be collected. Never an open-ended wait (#2283).
+  return { reason: 'settling', until: pending.pickupNextAt && pending.pickupNextAt > now
+    ? pending.pickupNextAt : pending.acceptedAt + GOAL_REPLY_TTL_MS };
 }
 
 async function chatStillWorking(conversationId: string, turnId: string, sessionId: string, now = Date.now()): Promise<boolean> {

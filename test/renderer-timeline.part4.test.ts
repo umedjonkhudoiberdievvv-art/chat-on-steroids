@@ -1197,6 +1197,48 @@ it('scrolls forward through evicted history with wheel, keyboard and scrollbar, 
   geometryChanges.disconnect();
 });
 
+it('bounds retained timeline rows while parked at the top during a long stream', async () => {
+  const rows = Array.from({ length: 160 }, (_, i): SessionEvent => ({ seq: i + 1, time: T0 + i,
+    source: 'extension', kind: 'user_message', messageId: `parked-${i}`, message: text(`Parked item ${i + 1}.`) }));
+  const { w, append } = await boot(rows);
+  const timeline = w.document.getElementById('timeline')!;
+  const pane = w.document.getElementById('chatBody')!;
+  Object.defineProperties(pane, { clientHeight: { value: 400 },
+    scrollHeight: { configurable: true, get: () => timeline.querySelectorAll('[data-timeline-key]').length * 20 } });
+  let geometryRows: Map<Element, number> | null = null;
+  const geometryChanges = new w.MutationObserver(() => { geometryRows = null; });
+  geometryChanges.observe(timeline, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-timeline-key'] });
+  w.HTMLElement.prototype.getBoundingClientRect = function () {
+    if (geometryChanges.takeRecords().length) geometryRows = null;
+    geometryRows ??= new Map([...timeline.querySelectorAll('[data-timeline-key]')].map((row, index) => [row, index]));
+    const index = geometryRows.get(this) ?? -1;
+    const top = index < 0 ? 0 : index * 20 - pane.scrollTop;
+    return { top, bottom: top + 20, height: 20 } as DOMRect;
+  };
+  const stream = async (firstSeq: number) => {
+    await append(Array.from({ length: 30 }, (_, i): SessionEvent => ({ seq: firstSeq + i, time: T0 + firstSeq + i,
+      source: 'extension', kind: 'user_message', messageId: `parked-${firstSeq + i - 1}`, message: text(`Parked item ${firstSeq + i}.`) })));
+  };
+  // Grow past one page at the bottom first: residency settles on the newest page.
+  for (let batch = 0; batch < 6; batch++) await stream(161 + batch * 30);
+  // Park inside that resident page, away from the older edge so no history page loads:
+  // the protected window anchors near the top while the tail keeps streaming.
+  const parkInsidePage = () => {
+    pane.dispatchEvent(new w.WheelEvent('wheel', { deltaY: -100 }));
+    pane.scrollTop = 600;
+    pane.dispatchEvent(new w.Event('scroll'));
+  };
+  parkInsidePage();
+  for (let batch = 0; batch < 6; batch++) {
+    await stream(341 + batch * 30);
+    parkInsidePage();
+  }
+  expect(timeline.querySelectorAll('[data-timeline-key]').length).toBeLessThanOrEqual(512);
+  expect(timeline.textContent).toContain('Parked item 241.');
+  expect(timeline.textContent).toContain('Parked item 520.');
+  geometryChanges.disconnect();
+});
+
 it('keeps a revised long answer reachable in both directions and never uses its revision as a history boundary', async () => {
   const rows = Array.from({ length: 360 }, (_, i): SessionEvent => ({ seq: i + 1, time: T0 + i,
     source: 'extension', kind: 'user_message', messageId: `origin-${i}`, message: text(`Origin row ${i + 1}.`) }));

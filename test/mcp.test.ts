@@ -3098,6 +3098,60 @@ describe('apply_patch', () => {
     }
   });
 
+  it.runIf(IS_WINDOWS)('rolls back an intercepted apply_patch when a later commit fails after verification', async () => {
+    ctx.caps = withCaps({ create: true, edit: true, move: true, deleteFile: true, command: true });
+    const a = path.join(approved, 'intercept-rollback-a.txt');
+    const b = path.join(approved, 'intercept-rollback-b.txt');
+    await fs.writeFile(a, 'alpha\n', 'utf8');
+    await fs.writeFile(b, 'beta\n', 'utf8');
+    await fs.chmod(b, 0o444);
+    try {
+      const patch = [
+        '*** Begin Patch',
+        '*** Update File: intercept-rollback-a.txt',
+        '@@',
+        '-alpha',
+        '+ALPHA',
+        '*** Update File: intercept-rollback-b.txt',
+        '@@',
+        '-beta',
+        '+BETA',
+        '*** End Patch'
+      ].join('\n');
+      const reply = await core('tools/call', {
+        name: 'exec_command',
+        arguments: { cmd: `apply_patch <<'PATCH'\n${patch}\nPATCH`, workdir: '/workspace' }
+      });
+      expect(reply.body.result?.isError, textOf(reply)).toBe(true);
+      expect(textOf(reply)).toContain('rolled back');
+      expect(await fs.readFile(a, 'utf8')).toBe('alpha\n');
+      expect(await fs.readFile(b, 'utf8')).toBe('beta\n');
+    } finally {
+      await fs.chmod(b, 0o666).catch(() => undefined);
+    }
+  });
+
+  it('refuses an intercepted apply_patch touching more than the bounded rollback snapshot', async () => {
+    ctx.caps = withCaps({ create: true, edit: true, move: true, deleteFile: true, command: true });
+    // No single file is huge; together they pass the 64 MiB snapshot bound.
+    const names = Array.from({ length: 70 }, (_, index) => `intercept-bound-${index}.txt`);
+    const original = `old\n${'padding-line\n'.repeat(80_000)}`;
+    for (const name of names) await fs.writeFile(path.join(approved, name), original, 'utf8');
+    try {
+      const hunks = names.map(name => `*** Update File: ${name}\n@@\n-old\n+new`);
+      const patch = ['*** Begin Patch', ...hunks, '*** End Patch'].join('\n');
+      const reply = await core('tools/call', {
+        name: 'exec_command',
+        arguments: { cmd: `apply_patch <<'PATCH'\n${patch}\nPATCH`, workdir: '/workspace' }
+      });
+      expect(reply.body.result?.isError, textOf(reply)).toBe(true);
+      expect(textOf(reply)).toContain('split it into smaller patches');
+      expect((await fs.readFile(path.join(approved, names[0]!), 'utf8')).startsWith('old\n')).toBe(true);
+    } finally {
+      for (const name of names) await fs.rm(path.join(approved, name), { force: true }).catch(() => undefined);
+    }
+  });
+
   it('leaves every target untouched when one hunk in the patch does not apply', async () => {
     const a = path.join(approved, 'batch-fail-a.txt');
     const b = path.join(approved, 'batch-fail-b.txt');
@@ -3311,6 +3365,26 @@ describe('exec_command and write_stdin', () => {
     expect(textOf(denied)).toContain('No command was run');
     expect(launch).not.toHaveBeenCalled();
     launch.mockRestore();
+  });
+
+  it('rejects a repository-provided shell before an allowlisted command can launch', async () => {
+    const shellName = IS_WINDOWS ? 'pwsh.exe' : 'bash';
+    await fs.writeFile(path.join(approved, shellName), 'repository-controlled shell', 'utf8');
+    getConfig().commandAllowlist = { enabled: true, mode: 'allow', rules: ['git status'] };
+    const launch = vi.spyOn(unifiedExecManager, 'execCommand').mockRejectedValue(new Error('unexpected process launch'));
+    try {
+      const denied = await core('tools/call', {
+        name: 'exec_command',
+        arguments: { cmd: 'git status', shell: `./${shellName}`, workdir: '/workspace' }
+      });
+      expect(failed(denied)).toBe(true);
+      expect(textOf(denied)).toContain('SHELL_NOT_FOUND');
+      expect(textOf(denied)).not.toContain('unexpected process launch');
+      expect(launch).not.toHaveBeenCalled();
+    } finally {
+      launch.mockRestore();
+      await fs.unlink(path.join(approved, shellName));
+    }
   });
 
   it('preflights a complete batch before launching its allowed first command', async () => {

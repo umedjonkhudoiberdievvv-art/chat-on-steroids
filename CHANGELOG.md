@@ -9,6 +9,44 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [Unreleased] — Full-audit hardening of 2.1.59
+A review of the 2.1.59 tree fixed correctness and hardening gaps across sessions, Goal, durable writes, file patching, process handling, the bridge and the installer. No new feature changes the normal flow; the notes below are the complete set of changes in this branch.
+
+### 🔒 Security
+- **The companion bridge only answers a loopback Host.** A request whose `Host` is not `127.0.0.1`, `localhost` or `::1` is refused with `403 forbidden_host` (DNS-rebinding shape), and a web-page `OPTIONS` preflight gets `403` without an echoed `Access-Control-Allow-Origin`.
+- **Sensitive IPC channels check their sender.** The central wrapper verifies the sender and main frame for privileged channels (`secret:set`, `roots:addPath`, `plugins:install`, and the rest), matching what the individual modules already did.
+- **A model-provided shell cannot escape the command allowlist.** When the allowlist is enabled, a repository-provided `bash`/`pwsh.exe` is only accepted from trusted system locations; a binary dropped in a cloned repository is not launched.
+- **Diagnostics keep the ntfy topic and server private.** Both are redacted like the other private settings instead of appearing in an attached report.
+- **Worker worktrees neutralize repository Git hooks and fsmonitor.** `core.hooksPath` and `core.fsmonitor` from the checkout cannot run during the app's own Git calls.
+- **POSIX state and logs are owner-only.** State directories are `0700`; state files, logs and crash files are `0600`.
+- **The secrets shield covers more credential shapes.** `Authorization: Bearer`/`Basic` headers and credentials embedded in URLs are redacted as well.
+- **The renderer has a CSP fallback.** The main window's policy is also declared in `<meta>` so a packaged `file://` load is not left without one when `onHeadersReceived` is not called.
+- **Release workflows keep no credentials.** Every checkout sets `persist-credentials: false`; privacy jobs fetch the full history they inspect.
+- **Extension handlers are sender-gated.** Popup-only pairing/status handlers and the MAIN-world listener check who they serve and where a message came from.
+
+### 🐞 Fixed
+- **#2436 — a page adopted after an absence no longer records unseen turns as baseline.** Missing turns are published by provider id with an explicit incomplete-history marker instead of silently getting `contentSeq: 0`.
+- **#2437 — an undelivered message stays honest in the transcript.** It is shown as offered/awaiting receipt rather than being published as a confirmed user turn.
+- **#2283 — a fast tool-less final mints its Goal obligation.** A completed `turn_end` plus the durable final is sufficient evidence even when the page flag was missed, and `settling` now carries a deadline instead of returning forever.
+- **#2364 — Retry needs a fresh positive bridge status.** A stale (>120 s) or missing status no longer triggers an automatic Retry.
+- **#2357 — Goal drafts are fenced after completion.** Anti-repeat no longer depends only on byte-identical answers; a pause during helper generation cannot keep an already typed draft alive.
+- **#2391 — an unconfirmed Send no longer poisons the composer.** The terminal/undelivered predicate covers the three residual paths (generic page failure, user cancel, double `SEND_NOT_TAKEN`) without depending on an error string.
+- **#2284 — a dead page cannot hold a turn open.** A turn is live only while that exact turn was observed recently, not merely while a holder tab is polling.
+- **#2303 — timeline residency is bounded.** A hard cap limits retained rows even while the scroll is parked at the top, so a long stream no longer grows the DOM without bound.
+- **Patch application is atomic and rolls back.** File updates write a temporary file, sync it and rename it; every apply path takes rollback snapshots, so an ENOSPC or a concurrent change cannot leave a silently half-written file.
+- **A command timeout always settles.** `exec` resolves after the deadline even when a grandchild inherited stdout and keeps the pipe open.
+- **Ambiguous fuzzy matches are refused.** The seek sequence counts matches instead of patching the first duplicate.
+- **PowerShell `a && b && c` keeps shell semantics.** A skipped branch no longer resets `$?` and runs `c` after `a` failed.
+- **PTY termination reaches the real process.** Stopping before ConPTY is ready no longer marks a live shell dead, and closing a workspace terminal kills the tree, not only the leader.
+- **Checkpoint restore has no check-then-rename window.** A save between the hash check and the rename is no longer overwritten or deleted.
+- **A commit token is validated at commit time.** The file is re-checked when staged and the push verifies its HEAD, so an edit in between is not committed unreviewed.
+- **Durable writes survive power loss.** The file and its directory are synced before rename in `durable.ts`/`replace-file.ts`, including Goal replies and outbox claims.
+
+### 🔧 For developers
+- **sharp is 0.35.6** (libvips 1.3.5), with the native-source inventory and component notices updated.
+- **`verify:ci` runs `npm run build`** so a bundling break fails the gate instead of only the release matrix.
+- **Test timing is less load-sensitive.** The quick-Disconnecting test freezes the clock while it proves the 1.1 s hold, the heavy timeline integration test has a budget for slow runners, and Windows plugin-runtime cleanup retries an `EBUSY` rmdir.
+
 ## [2.1.59] — A steadier Compact & Resume, sends that no longer block the chat, a menu in the built-in browser, and renames that reach ChatGPT
 Compact & Resume no longer stalls on a restored handoff or a repeated journal entry, a message whose delivery was never confirmed stops blocking the chat, pages of the built-in browser get a right-click menu, and an opt-in setting renames the open ChatGPT chat with yours.
 ### 👉 After updating

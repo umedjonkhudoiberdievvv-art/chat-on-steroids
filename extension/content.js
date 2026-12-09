@@ -1200,6 +1200,9 @@
   let goalConfig = null;
   /** The app's word on this chat's Retry (#2076): null from an older app, which keeps the page's own rule. */
   let appHistoryRetry = null;
+  /** Chats this app generation has given that word for at least once (#2364): for those, a stale or
+   * vanished word holds Retry instead of falling back to the page's rule, which is an older app's. */
+  const appHistoryWordRoutes = new Set();
   /** The chat the app last answered about at all, with or without that word (CodeRabbit on #2080). */
   let appHistoryAnsweredFor = null;
   let goalDraft = null;
@@ -7658,6 +7661,7 @@
       // (CodeRabbit on #2080): a reply for chat A never speaks for chat B.
       if (CLF_DOM.conversationId() === forId) {
         appHistoryAnsweredFor = forId;
+        if (data.historyRetry && typeof data.historyRetry === 'object') appHistoryWordRoutes.add(forId);
         appHistoryRetry = data.historyRetry && typeof data.historyRetry === 'object'
           ? { conversationId: forId, wanted: data.historyRetry.wanted !== false,
             until: Number.isFinite(data.historyRetry.until) ? data.historyRetry.until : 0, at: Date.now() } : null;
@@ -13155,7 +13159,11 @@
     // without the word is an older one, and the page's own rule applies (CodeRabbit on #2080).
     const unanswered = appHistoryAnsweredFor !== route && now - historyRouteSince < APP_HISTORY_FIRST_ANSWER_MS;
     const applies = word && word.conversationId === route && now - word.at <= APP_HISTORY_RETRY_FRESH_MS;
+    // This app generation has spoken for this chat before: a word that went stale or stopped
+    // coming is silence from a known app, not an older app's — hold until it speaks again (#2364).
+    const spokenFor = appHistoryWordRoutes.has(route);
     const why = unanswered ? 'waiting for the app\'s first answer about this chat'
+      : spokenFor && !applies ? 'the app\'s last word about this chat is no longer fresh; waiting for its next answer'
       // A Stop since the app's last word revokes it: a newer answer is needed (CodeRabbit on #2080).
       : applies && stopRequestedAt && word.at <= stopRequestedAt ? 'Stop was pressed; waiting for the app\'s next answer'
       : !applies ? ''

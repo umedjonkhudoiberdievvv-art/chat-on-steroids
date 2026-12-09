@@ -2459,6 +2459,7 @@
   "Archive worker chats in ChatGPT when their task is done": "Görevi biten worker sohbetlerini ChatGPT'de arşivle",
   "Goal paused": "Hedef duraklatıldı",
   "ChatGPT gave the same answer three times in a row, so Goal stopped asking. Open the chat to continue.": "ChatGPT art arda üç kez aynı yanıtı verdi, bu yüzden Hedef sormayı bıraktı. Devam etmek için sohbeti aç.",
+  "ChatGPT only declared completion or waiting, so Goal stopped asking. Open the chat to continue.": "ChatGPT yalnızca tamamlandığını veya beklediğini bildirdi, bu yüzden Hedef sormayı bıraktı. Devam etmek için sohbeti aç.",
   "Keep awake while a chat works": "Bir sohbet çalışırken uyanık tut",
   "Stops the computer from going to sleep, so long runs keep going. Some Windows laptops still sleep once the screen turns off; for those, choose “The computer and screen”.": "Bilgisayarın uyku moduna geçmesini engeller, böylece uzun çalışmalar sürer. Bazı Windows dizüstü bilgisayarlar ekran kapanınca yine de uyur; bunlar için “Bilgisayar ve ekran” seçeneğini seç.",
   "The computer": "Bilgisayar",

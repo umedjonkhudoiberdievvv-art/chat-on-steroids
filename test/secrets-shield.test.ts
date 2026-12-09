@@ -48,6 +48,19 @@ describe('secrets shield (masking only unmistakable credentials)', () => {
     expect(maskSecrets(line).text).toBe(expected);
   });
 
+  it.each([
+    ['Authorization: Bearer bearer-token-1234567890', 'authorization'],
+    ['Authorization: Basic dXNlcjpwYXNzd29yZA==', 'authorization'],
+    ['Bearer bearer-token-1234567890', 'authorization'],
+    ['https://user:url-password-123@example.com/private', 'URL credential'],
+    ['POST /mcp/local/mcp-endpoint-token-12345 HTTP/1.1', 'MCP endpoint']
+  ])('masks contextual credentials without exposing their values: %s', (line, kind) => {
+    const { text, masked } = maskSecrets(line);
+    expect(masked).toEqual([kind]);
+    expect(text).toContain(`[${kind} hidden by Chat On Steroids]`);
+    expect(text).not.toMatch(/bearer-token-1234567890|dXNlcjpwYXNzd29yZA|url-password-123|mcp-endpoint-token-12345/);
+  });
+
   it('masks secret settings in a file with Windows line endings', () => {
     expect(maskSecrets('A=1\r\nAPI_TOKEN=abcdefgh12345678\r\nB=2\r\n').text).toBe('A=1\r\nAPI_TOKEN=[value hidden by Chat On Steroids]\r\nB=2\r\n');
   });

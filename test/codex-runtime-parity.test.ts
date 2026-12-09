@@ -129,6 +129,20 @@ describe('Codex unified exec runtime parity', () => {
     expect(path.normalize(resolved!.shellPath)).toBe(path.normalize(shellFile));
   });
 
+  it('rejects a repository-local model shell when command policy requires a trusted system shell', async () => {
+    const root = await mkdtemp(path.join(tmpdir(), 'clf-shell-trusted-'));
+    tempRoots.push(root);
+    const shellFile = path.join(root, process.platform === 'win32' ? 'pwsh.exe' : 'bash');
+    await writeFile(shellFile, 'repository-controlled shell', 'utf8');
+    if (process.platform !== 'win32') await chmod(shellFile, 0o755);
+    const relative = process.platform === 'win32' ? '.\\pwsh.exe' : './bash';
+
+    expect(getShellByModelProvidedPath(relative, root)).not.toBeNull();
+    expect(getShellByModelProvidedPath(relative, root, true)).toBeNull();
+    const system = defaultUserShell();
+    expect(getShellByModelProvidedPath(system.shellPath, root, true)).toEqual(system);
+  });
+
   it.runIf(process.platform !== 'win32')('requires the POSIX executable bit for an explicit shell', async () => {
     const root = await mkdtemp(path.join(tmpdir(), 'clf-shell-executable-'));
     tempRoots.push(root);

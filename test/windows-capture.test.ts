@@ -67,7 +67,7 @@ Write-Output 'CAPTURE_RUNTIME_VERIFIED'
       // Add-Type compiles C# in a cold PowerShell. Alone that takes seconds; under the full CI
       // suite on a Windows runner it has taken longer than 15 s, and the kill then read only as
       // "Command failed". Correctness is under test here, not speed.
-      const { stdout } = await execute('powershell.exe', ['-NoProfile', '-NonInteractive', '-File', script], {
+      const { stdout } = await execute('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script], {
         windowsHide: true,
         timeout: 90_000,
         maxBuffer: 32_768

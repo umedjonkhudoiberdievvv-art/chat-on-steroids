@@ -23,6 +23,8 @@ export function stopNoticeTexts(): Record<(typeof STOP_NOTICE_TEXTS)[number], st
     'Goal paused': t('Goal paused'),
     'ChatGPT gave the same answer three times in a row, so Goal stopped asking. Open the chat to continue.':
       t('ChatGPT gave the same answer three times in a row, so Goal stopped asking. Open the chat to continue.'),
+    'ChatGPT only declared completion or waiting, so Goal stopped asking. Open the chat to continue.':
+      t('ChatGPT only declared completion or waiting, so Goal stopped asking. Open the chat to continue.'),
     'The reviewer found a problem Goal cannot safely go past. Open the chat to check it.':
       t('The reviewer found a problem Goal cannot safely go past. Open the chat to check it.'),
     'Recovery slowed': t('Recovery slowed'),

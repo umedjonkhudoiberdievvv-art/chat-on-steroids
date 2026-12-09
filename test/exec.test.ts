@@ -83,6 +83,24 @@ describe('runCommand', () => {
     expect(Date.now() - started).toBeLessThan(20_000);
   });
 
+  it('settles a timeout when an orphaned grandchild keeps the captured pipes open', async () => {
+    const grandchild = 'setTimeout(() => process.exit(0), 7000)';
+    const command = IS_WINDOWS ? 'powershell.exe' : node;
+    const args = IS_WINDOWS
+      ? ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command',
+        `$s = New-Object System.Diagnostics.ProcessStartInfo; $s.FileName = '${node.replace(/'/g, "''")}'; ` +
+        `$s.Arguments = '-e "${grandchild}"'; $s.UseShellExecute = $false; $s.CreateNoWindow = $true; ` +
+        '$p = [System.Diagnostics.Process]::Start($s)']
+      : ['-e', `const {spawn}=require('node:child_process'); const child=spawn(process.execPath, ['-e', ${JSON.stringify(grandchild)}], {detached:true, stdio:['ignore','inherit','inherit']}); child.unref(); process.exit(0);`];
+
+    const started = Date.now();
+    const result = await runCommand(command, args, cwd, 1000);
+
+    expect(result.timedOut).toBe(true);
+    // The grandchild exits after seven seconds. A bounded timeout must not wait for that pipe EOF.
+    expect(Date.now() - started).toBeLessThan(5000);
+  }, 12_000);
+
   it.runIf(!IS_WINDOWS)('kills the whole POSIX process group when a command times out', async () => {
     const pidFile = path.join(cwd, 'timeout-grandchild.pid');
     const survived = path.join(cwd, 'timeout-grandchild-survived.txt');

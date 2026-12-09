@@ -1,7 +1,8 @@
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdtemp, mkdir, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { rawPromises } from '../src/main/rawfs.js';
 import {
   DEFAULT_APPLY_PATCH_FILE_UPDATE_MODE,
   executeApplyPatch,
@@ -19,7 +20,72 @@ async function tempRoot(): Promise<string> {
 
 describe('Codex apply_patch runtime parity', () => {
   afterEach(async () => {
+    vi.restoreAllMocks();
     await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+  });
+
+  it('keeps the original file whole when a replacement runs out of space', async () => {
+    const root = await tempRoot();
+    const target = path.join(root, 'notes.txt');
+    await writeFile(target, 'original text\n');
+
+    const directWrite = rawPromises.writeFile.bind(rawPromises);
+    const directOpen = rawPromises.open.bind(rawPromises);
+    const noSpace = Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+    vi.spyOn(rawPromises, 'writeFile').mockImplementation((async (file: string, _data: string, options: unknown) => {
+      // Node opens an existing destination with O_TRUNC before a disk-full write fails.
+      await directWrite(file, 'partial', options as never);
+      throw noSpace;
+    }) as typeof rawPromises.writeFile);
+    vi.spyOn(rawPromises, 'open').mockImplementation((async (file: string, flags: string, mode?: number) => {
+      const handle = await directOpen(file, flags, mode);
+      if (flags === 'wx') {
+        const write = handle.writeFile.bind(handle);
+        vi.spyOn(handle, 'writeFile').mockImplementation(async () => {
+          await write('partial');
+          throw noSpace;
+        });
+      }
+      return handle;
+    }) as typeof rawPromises.open);
+
+    const result = await executeApplyPatch({
+      cwd: root,
+      patch: `*** Begin Patch
+*** Update File: notes.txt
+@@
+-original text
++replacement text
+*** End Patch`
+    });
+
+    expect(result.exitCode).toBe(1);
+    await expect(readFile(target, 'utf8')).resolves.toBe('original text\n');
+    await expect(readdir(root)).resolves.toEqual(['notes.txt']);
+  });
+
+  it.skipIf(process.platform === 'win32')('replaces a symlink target without replacing the link or its mode', async () => {
+    const root = await tempRoot();
+    const target = path.join(root, 'actual.sh');
+    const link = path.join(root, 'linked.sh');
+    await writeFile(target, 'old\n', { mode: 0o751 });
+    await chmod(target, 0o751);
+    await symlink(target, link);
+
+    const result = await executeApplyPatch({
+      cwd: root,
+      patch: `*** Begin Patch
+*** Update File: linked.sh
+@@
+-old
++new
+*** End Patch`
+    });
+
+    expect(result.exitCode).toBe(0);
+    await expect(readFile(target, 'utf8')).resolves.toBe('new\n');
+    expect((await lstat(link)).isSymbolicLink()).toBe(true);
+    expect((await stat(target)).mode & 0o777).toBe(0o751);
   });
 
   it('parses the current optional Environment ID preamble', () => {
@@ -137,6 +203,46 @@ describe('Codex apply_patch runtime parity', () => {
     ).rejects.toThrow(/patch target is not a regular file/);
     await expect(readFile(first, 'utf8')).resolves.toBe('before\n');
     await expect(readFile(source, 'utf8')).resolves.toBe('source\n');
+  });
+
+  it('refuses an ambiguous fuzzy match instead of editing the first duplicate', async () => {
+    const root = await tempRoot();
+    const target = path.join(root, 'duplicates.txt');
+    const original = 'const first = 1;\n  value = 1  \nconst middle = 1;\n\tvalue = 1\t\n';
+    await writeFile(target, original);
+
+    const result = await executeApplyPatch({
+      cwd: root,
+      patch: `*** Begin Patch
+*** Update File: duplicates.txt
+@@
+-value = 1
++value = 2
+*** End Patch`
+    });
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toMatch(/ambiguous/i);
+    await expect(readFile(target, 'utf8')).resolves.toBe(original);
+  });
+
+  it('still prefers an exact match over a fuzzy duplicate', async () => {
+    const root = await tempRoot();
+    const target = path.join(root, 'exact.txt');
+    await writeFile(target, ' value = 1 \nvalue = 1\n');
+
+    const result = await executeApplyPatch({
+      cwd: root,
+      patch: `*** Begin Patch
+*** Update File: exact.txt
+@@
+-value = 1
++value = 2
+*** End Patch`
+    });
+
+    expect(result.exitCode).toBe(0);
+    await expect(readFile(target, 'utf8')).resolves.toBe(' value = 1 \nvalue = 2\n');
   });
 
   it('matches upstream fuzzy Unicode punctuation when patch context uses ASCII', async () => {

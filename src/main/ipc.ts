@@ -777,9 +777,36 @@ function scheduleIpcError(err: unknown): string {
     : 'The schedule operation failed. Check the local app logs for details.';
 }
 
+/** The main window whose renderer owns the channels below; set by `registerIpc`. */
+let ipcMainWindow: (() => BrowserWindow | null) | null = null;
+
+/**
+ * A real Electron invoke always carries its sender. When it does, only the main window's
+ * main frame may use these channels — a subframe or another window is refused before the
+ * handler (and any zod parsing or side effect) runs. Synthetic events without a sender
+ * (unit tests driving the registered callback directly) keep working.
+ */
+function refusedForeignIpcSender(event: IpcMainInvokeEvent): boolean {
+  const sender = (event as IpcMainInvokeEvent | null | undefined)?.sender;
+  // A real WebContents can send; synthetic test senders (a bare `{}` identity) cannot and
+  // are not an invoke boundary.
+  if (!sender || typeof sender.send !== 'function') return false;
+  const window = ipcMainWindow?.();
+  if (!window || window.isDestroyed()) return false;
+  try {
+    return sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame;
+  } catch {
+    return true;
+  }
+}
+
 /** Wraps a handler so a thrown error becomes a message the UI can show. */
 function handle<T>(channel: string, fn: (payload: unknown, event: IpcMainInvokeEvent) => Promise<T>): void {
   ipcMain.handle(channel, async (event, payload: unknown) => {
+    if (refusedForeignIpcSender(event)) {
+      logWarn(`ipc: refused ${channel} from a sender that is not the main window's main frame`);
+      return { ok: false as const, error: 'Refused: this request did not come from the app window.' };
+    }
     try {
       return { ok: true as const, data: await fn(payload, event) };
     } catch (err) {
@@ -834,6 +861,7 @@ export function personsMessage(entry: InputEntry): boolean {
 }
 
 export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall: () => void): void {
+  ipcMainWindow = getWindow;
   registerWorkspaceTerminalIpc(getWindow);
   registerAgentOutputIpc(getWindow);
   registerDictationIpc(getWindow);
@@ -1721,8 +1749,9 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     return commitProjectChanges(request.projectId, request);
   });
   handle('projectCommit:push', async payload => {
-    const { projectId } = z.object({ projectId: projectFileId }).strict().parse(payload);
-    return pushProject(projectId);
+    const { projectId, branch, commit } = z.object({ projectId: projectFileId, branch: z.string().min(1).max(512),
+      commit: z.string().regex(/^[0-9a-f]{40,64}$/) }).strict().parse(payload);
+    return pushProject(projectId, { branch, commit });
   });
   handle('projectCommit:pullRequest', async payload => {
     const { projectId, title, body } = z.object({ projectId: projectFileId, title: z.string().max(1_000), body: z.string().max(10_000) }).strict().parse(payload);

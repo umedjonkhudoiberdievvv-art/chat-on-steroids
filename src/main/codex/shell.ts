@@ -10,7 +10,7 @@
  * `default_user_shell_from_path` goes straight to PowerShell regardless.
  */
 
-import { accessSync, constants, existsSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, realpathSync, statSync } from 'node:fs';
 import nodePath from 'node:path';
 
 export type ShellType = 'zsh' | 'bash' | 'powershell' | 'sh' | 'cmd';
@@ -181,7 +181,33 @@ export function ultimateFallbackShell(): DetectedShell {
  * Bare recognised names such as `pwsh` or `bash` may still be resolved through PATH. A
  * path-like value, however, means exactly that file and nothing else.
  */
-export function getShellByModelProvidedPath(shellPath: string, cwd: string = process.cwd()): DetectedShell | null {
+function trustedSystemRoots(): string[] {
+  if (process.platform !== 'win32') return ['/bin', '/usr/bin', '/usr/local/bin', '/opt/homebrew/bin'];
+  const systemRoot = process.env['SystemRoot'] || 'C:\\Windows';
+  const programFiles = process.env['ProgramFiles'] || 'C:\\Program Files';
+  return [
+    nodePath.join(systemRoot, 'System32'),
+    nodePath.join(programFiles, 'PowerShell'),
+    nodePath.join(programFiles, 'Git', 'bin'),
+    nodePath.join(programFiles, 'Git', 'usr', 'bin')
+  ];
+}
+
+/** Resolve both sides so a trusted-looking symlink cannot point back into a checkout. */
+function isTrustedSystemShell(shellPath: string): boolean {
+  if (!nodePath.isAbsolute(shellPath)) return false;
+  try {
+    const candidate = realpathSync(shellPath);
+    return trustedSystemRoots().some(root => {
+      try {
+        const relative = nodePath.relative(realpathSync(root), candidate);
+        return relative === '' || (!relative.startsWith(`..${nodePath.sep}`) && relative !== '..' && !nodePath.isAbsolute(relative));
+      } catch { return false; }
+    });
+  } catch { return false; }
+}
+
+function resolveModelProvidedShell(shellPath: string, cwd: string): DetectedShell | null {
   const shellType = detectShellType(shellPath);
   if (!shellType) return null;
   const pathLike = nodePath.isAbsolute(shellPath) || /[\\/]/.test(shellPath);
@@ -210,6 +236,15 @@ export function getShellByModelProvidedPath(shellPath: string, cwd: string = pro
     return resolved ? { shellType: 'powershell', shellPath: resolved } : null;
   }
   return getShell(shellType, shellPath);
+}
+
+export function getShellByModelProvidedPath(
+  shellPath: string,
+  cwd: string = process.cwd(),
+  trustedSystemOnly = false
+): DetectedShell | null {
+  const shell = resolveModelProvidedShell(shellPath, cwd);
+  return shell && (!trustedSystemOnly || isTrustedSystemShell(shell.shellPath)) ? shell : null;
 }
 
 let cachedDefaultShell: { key: string; shell: DetectedShell } | null = null;

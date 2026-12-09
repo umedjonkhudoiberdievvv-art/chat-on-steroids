@@ -7,10 +7,11 @@
  * — a pending worker→prime message or a "resume in a new chat" command that evaporates
  * because the app was reopened is exactly the class of loss this app exists to prevent.
  *
- * So: write to a temp file, rename over the target (atomic on NTFS), and coalesce
- * bursts on a short timer so a chatty broker does not rewrite the file per message.
- * Reads normally return null on corruption so the app can start. Authority ledgers
- * can require strict reads: unreadable state must not become a fresh grant.
+ * So: write and sync a temp file, close it, rename over the target, then sync the containing
+ * directory where supported. Bursts coalesce on a short timer so a chatty broker does not rewrite
+ * the file per message. Filesystems without directory sync still get atomic replacement, not an
+ * invented power-loss guarantee. Reads normally return null on corruption so the app can start.
+ * Authority ledgers can require strict reads: unreadable state must not become a fresh grant.
  */
 
 import { constants, promises as fs } from 'node:fs';
@@ -124,6 +125,41 @@ function enqueue(name: string, write: () => Promise<void>): Promise<void> {
   return queued;
 }
 
+const DIRECTORY_SYNC_UNSUPPORTED = new Set(['EBADF', 'EINVAL', 'ENOTSUP', 'EOPNOTSUPP']);
+async function syncDirectory(directory: string): Promise<void> {
+  // Node cannot open a directory for fsync on Windows. Other filesystems can reject the
+  // directory flush itself; there the rename remains atomic, but its power-loss durability
+  // cannot be guaranteed by this primitive. All other open/sync/close failures still reject.
+  if (process.platform === 'win32') return;
+  try {
+    const handle = await fs.open(directory, 'r');
+    try { await handle.sync(); } finally { await handle.close(); }
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code ?? '';
+    if (!DIRECTORY_SYNC_UNSUPPORTED.has(code)) throw error;
+  }
+}
+
+/**
+ * Publishes a complete sibling temporary file. The caller retains ownership of failed-temp cleanup.
+ * The handle closes before rename for Windows. Unsupported directory syncs are skipped; other failures reject.
+ */
+export async function publishFileDurably(
+  temporary: string,
+  target: string,
+  contents: string,
+  options: { mode?: number; restoreMode?: number } = {}
+): Promise<void> {
+  const handle = await fs.open(temporary, 'w', options.mode);
+  try {
+    await fs.writeFile(handle, contents, 'utf8');
+    if (options.restoreMode !== undefined) await handle.chmod(options.restoreMode);
+    await handle.sync();
+  } finally { await handle.close(); }
+  await fs.rename(temporary, target);
+  await syncDirectory(path.dirname(target));
+}
+
 /** Explicit recovery only: preserve the original before atomically replacing it.
  * The ledger owner must serialize validation and recovery with its other operations.
  * Unlike an ordinary write, failed recovery never schedules a replacement on retry.
@@ -138,8 +174,7 @@ export async function recoverDurable(name: string, value: unknown): Promise<void
     // Do not replace a directory or follow a link out of the state store.
     if (!(await fs.lstat(target)).isFile()) throw new Error('State file is unavailable');
     await fs.copyFile(target, path.join(root, `${name}.recovery-${randomUUID()}.json`), constants.COPYFILE_EXCL);
-    await fs.writeFile(`${target}.tmp`, JSON.stringify(value), 'utf8');
-    await fs.rename(`${target}.tmp`, target);
+    await publishFileDurably(`${target}.tmp`, target, JSON.stringify(value), { mode: 0o600 });
   });
   revisions.set(name, ++revision);
 }
@@ -192,12 +227,11 @@ async function flushOne(name: string, slot: PendingWrite): Promise<void> {
       slot.value = slot.snapshot();
       delete slot.snapshot;
     }
-    await fs.mkdir(root, { recursive: true });
+    await fs.mkdir(root, { recursive: true, mode: 0o700 });
     if (slot.value === null) {
       await fs.rm(target, { force: true });
     } else {
-      await fs.writeFile(tmp, JSON.stringify(slot.value), 'utf8');
-      await fs.rename(tmp, target);
+      await publishFileDurably(tmp, target, JSON.stringify(slot.value), { mode: 0o600 });
     }
   } catch (err) {
     logWarn(`could not save ${name} state: ${safeWriteFailure(err)}`);

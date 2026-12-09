@@ -356,6 +356,8 @@ it('updates an offered injection receipt in its existing transcript position', a
   const message: SessionEvent = { seq: 1, time: T0, source: 'app', kind: 'user_message', messageId: 'input:receipt-test', message: text('Injected instruction'), inputDelivery: 'offered' };
   const app = await boot([message, toolCall(2, 'later-work')]);
   expect(app.w.document.querySelector('.input-receipt')?.getAttribute('aria-label')).toBe('Sent to the active turn · awaiting receipt');
+  expect(app.w.document.querySelector('.input-receipt-label')?.textContent).toBe('Awaiting receipt');
+  expect(app.w.document.querySelector('.is-awaiting-receipt')).not.toBeNull();
   app.live.events[0] = { ...message, seq: 3, inputDelivery: 'confirmed' };
   await app.append([]);
   expect(app.w.document.querySelectorAll('.input-receipt')).toHaveLength(1);

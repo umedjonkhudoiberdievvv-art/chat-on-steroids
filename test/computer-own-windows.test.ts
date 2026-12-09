@@ -93,7 +93,7 @@ if ([OwnProbe]::Window(4) -eq '') { throw 'another process window was hidden' }
     try {
       const file = path.join(directory, 'probe.ps1');
       writeFileSync(file, script);
-      const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-File', file],
+      const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file],
         { encoding: 'utf8', windowsHide: true, timeout: 30_000 });
       expect(result.status, result.stderr || result.stdout).toBe(0);
       expect(result.stdout).toContain('own windows passed');

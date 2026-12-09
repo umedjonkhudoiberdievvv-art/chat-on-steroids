@@ -584,8 +584,28 @@ class UnifiedExecProcess {
       // node-pty queues `kill()` until the pty reports ready and drops it silently if that
       // never happens, so the process tree is the authority here, not the handle. `pid` is a
       // live read for exactly this reason.
-      if (this.pid > 0) await terminateProcessTree(this.pid, true);
-    } else if (this.child?.pid !== undefined) {
+      let treeKilled = false;
+      if (!this.exited && this.pid > 0) {
+        treeKilled = true;
+        await terminateProcessTree(this.pid, true);
+      }
+      // Before ConPTY is ready there is no pid and no exit to invent one from: only the
+      // real onExit proves the shell died. Wait for it (polling for a pid to appear, in
+      // case the queued kill is dropped once ready), so callers release this entry only
+      // after the process is actually gone. A hung ConPTY can still delay the caller;
+      // app shutdown bounds the whole phase externally.
+      while (!this.exited) {
+        const exited = await Promise.race([this.completion.then(() => true), sleep(10).then(() => false)]);
+        if (exited) break;
+        if (!treeKilled && this.pid > 0) {
+          treeKilled = true;
+          await terminateProcessTree(this.pid, true);
+        }
+      }
+      this.closeOutput();
+      return;
+    }
+    if (this.child?.pid !== undefined) {
       await terminateProcessTree(this.child.pid, true);
     }
     this.signalExit(this.exit);
@@ -1219,17 +1239,18 @@ export class UnifiedExecProcessManager {
 
   async terminateAllProcesses(): Promise<void> {
     const entries = [...this.processes.values()];
-    for (const id of new Set([...this.reservedProcessIds, ...this.completed.keys()])) this.releaseListener?.(id);
-    this.completed.clear();
-    this.processes.clear();
-    this.reservedProcessIds.clear();
-    // App shutdown is the caller that matters, so this has to behave like `terminateProcess`
-    // does for one id: skip the sessions that are already gone rather than spending a taskkill
-    // on each. Awaiting them one after another also made a quit cost the *sum* of every
+    // Terminate first and release only afterward: a PTY terminate resolves only on its
+    // real exit, and releasing the entry earlier would forget a shell still dying
+    // (and free its id for reuse while it is). App shutdown bounds this phase externally.
+    // Awaiting them one after another also made a quit cost the *sum* of every
     // termination, and let a single rejection abandon every session queued behind it.
     await Promise.allSettled(
       entries.filter((entry) => !entry.process.hasExited()).map((entry) => entry.process.terminate())
     );
+    for (const id of new Set([...this.reservedProcessIds, ...this.completed.keys()])) this.releaseListener?.(id);
+    this.completed.clear();
+    this.processes.clear();
+    this.reservedProcessIds.clear();
   }
 
   private refreshProcessState(processId: number): ProcessStatus {

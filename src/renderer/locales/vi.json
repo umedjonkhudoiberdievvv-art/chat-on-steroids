@@ -2423,6 +2423,7 @@
   "Archive worker chats in ChatGPT when their task is done": "Lưu trữ chat của worker trong ChatGPT khi xong nhiệm vụ",
   "Goal paused": "Goal đã tạm dừng",
   "ChatGPT gave the same answer three times in a row, so Goal stopped asking. Open the chat to continue.": "ChatGPT đã trả lời giống hệt nhau ba lần liên tiếp, nên Goal ngừng hỏi tiếp. Mở cuộc trò chuyện để tiếp tục.",
+  "ChatGPT only declared completion or waiting, so Goal stopped asking. Open the chat to continue.": "ChatGPT chỉ tuyên bố đã hoàn thành hoặc đang chờ, nên Goal ngừng hỏi tiếp. Mở cuộc trò chuyện để tiếp tục.",
   "Keep awake while a chat works": "Giữ thức khi một cuộc trò chuyện đang làm việc",
   "Stops the computer from going to sleep, so long runs keep going. Some Windows laptops still sleep once the screen turns off; for those, choose “The computer and screen”.": "Ngăn máy tính chuyển sang chế độ ngủ để các lần chạy dài tiếp tục. Một số laptop Windows vẫn ngủ khi màn hình tắt; với những máy đó, hãy chọn “Máy tính và màn hình”.",
   "The computer": "Máy tính",

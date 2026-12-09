@@ -979,7 +979,7 @@ export function effectiveCapabilities(
 async function persistConfig(parsed: Config): Promise<Config> {
   const tmp = `${configPath}.tmp`;
   await fs.mkdir(path.dirname(configPath), { recursive: true });
-  await fs.writeFile(tmp, JSON.stringify(parsed, null, 2), 'utf8');
+  await fs.writeFile(tmp, JSON.stringify(parsed, null, 2), { encoding: 'utf8', mode: 0o600 });
   await fs.rename(tmp, configPath);
   // Only publish the new in-memory state after the durable write succeeded. A disk
   // error must not leave the UI believing settings were saved when they were not.

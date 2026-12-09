@@ -14,13 +14,13 @@
  */
 
 type Kind = 'private key' | 'OpenAI key' | 'Anthropic key' | 'GitHub token' | 'AWS access key' | 'Stripe key' |
-  'Slack token' | 'Google API key' | 'JSON Web Token' | 'secret setting';
+  'Slack token' | 'Google API key' | 'JSON Web Token' | 'secret setting' | 'authorization' | 'URL credential' | 'MCP endpoint';
 
 const marker = (kind: string): string => `[${kind} hidden by Chat On Steroids]`;
 const VALUE_MARKER = '[value hidden by Chat On Steroids]';
 
 /** Prefixes and names any maskable value contains; text without one is returned untouched at once. */
-const TRIGGER = /sk-|gh[pousr]_|github_pat_|AKIA|ASIA|[sr]k_(?:live|test)_|xox[abprs]-|AIza|eyJ|PRIVATE KEY|(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASS|CREDENTIALS?|AUTH)["']?\s*[:=]/;
+const TRIGGER = /sk-|gh[pousr]_|github_pat_|AKIA|ASIA|[sr]k_(?:live|test)_|xox[abprs]-|AIza|eyJ|PRIVATE KEY|Authorization\s*:|Bearer\s|:\/\/|\/mcp\/|(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|PASS|CREDENTIALS?|AUTH)["']?\s*[:=]/i;
 
 /** Each provider's own key shape. Order matters only for overlaps: earlier wins. */
 const TOKEN_PATTERNS: ReadonlyArray<readonly [RegExp, Kind]> = [
@@ -32,6 +32,17 @@ const TOKEN_PATTERNS: ReadonlyArray<readonly [RegExp, Kind]> = [
   [/\bxox[abprs]-[A-Za-z0-9-]{10,}/g, 'Slack token'],
   [/\bAIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])/g, 'Google API key'],
   [/\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, 'JSON Web Token']
+];
+
+/** Credentials whose surrounding protocol syntax proves their meaning, not their entropy. */
+const CONTEXT_PATTERNS: ReadonlyArray<readonly [RegExp, Kind, (match: RegExpMatchArray) => string]> = [
+  [/\b(Authorization:\s*(?:Basic|Bearer|Token))\s+[^\s"']+/gi, 'authorization',
+    match => `${match[1]} ${marker('authorization')}`],
+  [/\bBearer\s+[A-Za-z0-9._~+/=-]{20,}/g, 'authorization', () => `Bearer ${marker('authorization')}`],
+  [/\b([a-z][a-z0-9+.-]*:\/\/)[^\s/:@]+:[^\s/@]+@/gi, 'URL credential',
+    match => `${match[1]}${marker('URL credential')}@`],
+  [/(\/mcp\/[a-z0-9-]+\/)[A-Za-z0-9_-]{20,}/g, 'MCP endpoint',
+    match => `${match[1]}${marker('MCP endpoint')}`]
 ];
 
 /** PEM (`-----BEGIN OPENSSH PRIVATE KEY-----`) and PGP (`-----BEGIN PGP PRIVATE KEY BLOCK-----`) blocks. */
@@ -100,6 +111,11 @@ export function maskSecrets(text: string): { text: string; masked: Kind[] } {
   for (const [pattern, kind] of TOKEN_PATTERNS) {
     for (const match of text.matchAll(pattern)) {
       hits.push({ start: match.index!, end: match.index! + match[0].length, kind, replacement: marker(kind) });
+    }
+  }
+  for (const [pattern, kind, replacement] of CONTEXT_PATTERNS) {
+    for (const match of text.matchAll(pattern)) {
+      hits.push({ start: match.index!, end: match.index! + match[0].length, kind, replacement: replacement(match) });
     }
   }
   // Only a setting's value is replaced; its name and quotes stay so the line still reads as a setting.

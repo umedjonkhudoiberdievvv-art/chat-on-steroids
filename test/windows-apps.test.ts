@@ -13,7 +13,7 @@ async function run(script: string): Promise<string> {
   try {
     const file = path.join(directory, 'test.ps1');
     await writeFile(file, `$ErrorActionPreference='Stop'\nfunction Get-WindowRows { return @() }\n${WINDOWS_APPS_SCRIPT}\n${script}`, 'utf8');
-    const { stdout } = await execute('powershell.exe', ['-NoProfile', '-NonInteractive', '-File', file], {
+    const { stdout } = await execute('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file], {
       // A ceiling, not an expectation: a cold PowerShell start can exceed 15 s on a loaded CI runner.
       // The app runs this script in its already-running helper.
       windowsHide: true, timeout: 60_000, maxBuffer: 32_768

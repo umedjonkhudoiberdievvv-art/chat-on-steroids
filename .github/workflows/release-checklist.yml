@@ -25,6 +25,8 @@ jobs:
       VERSION: ${{ inputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Open the checklist issue
         run: |
           node -e 'const fs = require("fs"); const v = process.env.VERSION.trim(); if (!/^v\d+\.\d+\.\d+$/.test(v)) throw new Error("Version must look like v2.1.22"); fs.writeFileSync("checklist.md", fs.readFileSync(".github/release-checklist.md", "utf8").replaceAll("VERSION", v))'

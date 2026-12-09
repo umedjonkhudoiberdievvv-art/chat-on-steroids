@@ -99,6 +99,19 @@ describe('automatic worker Git worktrees', () => {
     expect(git(repo, ['status', '--porcelain'])).toContain('file.txt');
   });
 
+  it('never executes a repository-configured fsmonitor command', async () => {
+    const marker = path.join(temp, 'fsmonitor-invoked');
+    const helper = path.join(temp, 'fsmonitor.cjs');
+    await write(helper, "require('node:fs').writeFileSync(process.argv[2], 'called');\n");
+    const quoted = (value: string) => JSON.stringify(value.replaceAll('\\', '/'));
+    git(repo, ['config', 'core.fsmonitor', `${quoted(process.execPath)} ${quoted(helper)} ${quoted(marker)}`]);
+
+    const lease = await allocate();
+    expect(await fs.stat(marker).then(() => true, () => false)).toBe(false);
+    await finalizeWorkerWorkspace({ lease, reason: 'cancelled', discardChanges: true, branch: { mode: 'discard' } });
+    expect(await fs.stat(marker).then(() => true, () => false)).toBe(false);
+  });
+
   it('reports fresh allocation provenance and never claims ownership of a recovered lease', async () => {
     const first = await allocate();
     expect(first.newlyCreated).toBe(true);

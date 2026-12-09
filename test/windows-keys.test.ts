@@ -36,7 +36,7 @@ foreach ($name in @('imaginary','☃')) {
 }
 @{us=@($us);german=@($german);altgr=@($altgr);numpad=@($numpad);enter=@($enter);physical=@($physical);keys=@($keys);failures=$failures} | ConvertTo-Json -Compress
 `, 'utf8');
-      const { stdout } = await promisify(execFile)('powershell.exe', ['-NoProfile', '-NonInteractive', '-File', file], {
+      const { stdout } = await promisify(execFile)('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file], {
         windowsHide: true, timeout: 15_000, maxBuffer: 32_768
       });
       const result = JSON.parse(stdout.trim());

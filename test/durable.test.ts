@@ -40,6 +40,13 @@ afterEach(async () => {
   for (const dir of cleanup.splice(0)) await fs.rm(dir, { recursive: true, force: true });
 });
 
+it.runIf(process.platform !== 'win32')('writes state files and directory owner-only on POSIX', async () => {
+  const dir = await tempStore();
+  await writeDurableNow('probe', { secret: true });
+  expect((await fs.stat(path.join(dir, 'state', 'probe.json'))).mode & 0o777).toBe(0o600);
+  expect((await fs.stat(path.join(dir, 'state'))).mode & 0o777).toBe(0o700);
+});
+
 async function tempStore(): Promise<string> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'clf-durable-'));
   cleanup.push(dir);
@@ -48,6 +55,99 @@ async function tempStore(): Promise<string> {
 }
 
 describe('durable state commit boundary', () => {
+  it.each(['immediate write', 'recovery'])('%s syncs the temporary file before rename and the containing directory afterward', async operation => {
+    const dir = await tempStore();
+    if (operation === 'recovery') await writeDurableNow('probe', { generation: 0 });
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { ...platform, value: 'linux' });
+    try {
+      const events: string[] = [];
+      const realOpen = fs.open.bind(fs);
+      vi.spyOn(fs, 'open').mockImplementation(async (file, flags, mode) => {
+        if (String(file) === path.join(dir, 'state')) {
+          events.push('open directory');
+          return {
+            sync: async () => { events.push('sync directory'); },
+            close: async () => { events.push('close directory'); }
+          } as unknown as Awaited<ReturnType<typeof realOpen>>;
+        }
+        events.push('open temporary');
+        const handle = await realOpen(file, flags, mode);
+        const sync = handle.sync.bind(handle);
+        vi.spyOn(handle, 'sync').mockImplementation(async () => {
+          events.push('sync temporary');
+          await sync();
+        });
+        const close = handle.close.bind(handle);
+        vi.spyOn(handle, 'close').mockImplementation(async () => {
+          events.push('close temporary');
+          await close();
+        });
+        return handle;
+      });
+      const realRename = fs.rename.bind(fs);
+      vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+        events.push('rename');
+        await realRename(from, to);
+      });
+
+      if (operation === 'recovery') await recoverDurable('probe', { generation: 1 });
+      else await writeDurableNow('probe', { generation: 1 });
+
+      expect(events).toEqual([
+        'open temporary', 'sync temporary', 'close temporary',
+        'rename', 'open directory', 'sync directory', 'close directory'
+      ]);
+      await expect(readDurable('probe')).resolves.toEqual({ generation: 1 });
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+    }
+  });
+
+  it.each(['EBADF', 'EINVAL', 'ENOTSUP', 'EOPNOTSUPP'])('accepts an unsupported directory sync (%s) after publication', async code => {
+    const dir = await tempStore();
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { ...platform, value: 'linux' });
+    try {
+      const realOpen = fs.open.bind(fs);
+      vi.spyOn(fs, 'open').mockImplementation(async (file, flags, mode) => {
+        if (String(file) !== path.join(dir, 'state')) return realOpen(file, flags, mode);
+        return {
+          sync: async () => { throw Object.assign(new Error('directory sync unsupported'), { code }); },
+          close: async () => undefined
+        } as unknown as Awaited<ReturnType<typeof realOpen>>;
+      });
+
+      await expect(writeDurableNow('probe', { generation: 1 })).resolves.toBeUndefined();
+      await expect(readDurable('probe')).resolves.toEqual({ generation: 1 });
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+    }
+  });
+
+  it('rejects a genuine directory sync failure without acknowledging persistence', async () => {
+    const dir = await tempStore();
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { ...platform, value: 'linux' });
+    try {
+      const realOpen = fs.open.bind(fs);
+      vi.spyOn(fs, 'open').mockImplementation(async (file, flags, mode) => {
+        if (String(file) !== path.join(dir, 'state')) return realOpen(file, flags, mode);
+        return {
+          sync: async () => { throw Object.assign(new Error('injected directory sync failure'), { code: 'EIO' }); },
+          close: async () => undefined
+        } as unknown as Awaited<ReturnType<typeof realOpen>>;
+      });
+      const onPersisted = vi.fn();
+
+      await expect(writeDurableNow('probe', { generation: 1 }, { onPersisted })).rejects.toMatchObject({ code: 'EIO' });
+      expect(onPersisted).not.toHaveBeenCalled();
+      await expect(readDurable('probe')).resolves.toEqual({ generation: 1 });
+    } finally {
+      Object.defineProperty(process, 'platform', platform);
+    }
+  });
+
   it('allows a missing strict ledger and reads a committed one', async () => {
     await tempStore();
     await expect(readDurable('probe', { strict: true })).resolves.toBeNull();

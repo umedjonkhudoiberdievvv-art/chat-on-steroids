@@ -144,6 +144,8 @@ interface LiveConversation {
     outcome?: TurnOutcome } | null;
   /** Visible ChatGPT-native activity rows, updated by the page's stable row identity. */
   pageTools: Map<string, ProgressRecord>;
+  /** Last batch this process observed from the page; staleness means no page is answering (#2284). */
+  lastObservedAt: number;
 }
 
 interface ProgressRecord {
@@ -471,7 +473,8 @@ async function initializeSessionForConversation(
     lastTurnStartedAt: history.lastTurnStartedAt,
     turnRequestIds: new Set<string>(),
     endedTurn: null,
-    pageTools: history.pageTools
+    pageTools: history.pageTools,
+    lastObservedAt: Date.now()
   });
   if (!known) {
     await appendEvent(summary.id, {
@@ -747,6 +750,8 @@ export function liveConversations(): Array<{
   endedTurns: number;
   /** Newest durable turn verdict; null when this chat has never reported an end. */
   lastTurnOutcome: TurnOutcome | null;
+  /** Last batch observed from the page in this process (ms). */
+  lastObservedAt: number;
 }> {
   return [...conversations.values()].map((entry) => ({
     conversationId: entry.conversationId,
@@ -755,7 +760,8 @@ export function liveConversations(): Array<{
     activeTurnId: entry.turnStartedAt !== null ? entry.turnId : null,
     activeTurnStartedAt: entry.turnStartedAt,
     endedTurns: entry.knownTurnEnds.size,
-    lastTurnOutcome: entry.lastTurnOutcome
+    lastTurnOutcome: entry.lastTurnOutcome,
+    lastObservedAt: entry.lastObservedAt
   }));
 }
 
@@ -2786,15 +2792,55 @@ async function recordChatObservationsNow(
   );
   if (!sessionId) return { sessionId: null, stored: 0, activity, goalCandidates: [] };
   const live = conversations.get(conversationId);
+  if (live) live.lastObservedAt = Date.now();
   let stored = 0;
   let recoveredGoalSeen = false;
   const goalCandidates: Array<{ replyId: string; turnId: string; eventSeq: number }> = [];
+  // Adopted page history carrying provider ids this record has never seen is evidence of a gap:
+  // turns written while no page was attached. Mark it once, honestly, instead of presenting the
+  // record as continuous (#2436). Replays find the ids stored by the first adoption and stay quiet.
+  let historyGapAt: number | undefined;
+  {
+    const historical = observations.filter(item => item.authoredTime === true &&
+      (item.kind === 'user_message' || item.kind === 'assistant_message'));
+    if (historical.length) {
+      const existing = await readRecentEvents(sessionId, 4096, { kinds: ['user_message', 'assistant_message'] });
+      const known = new Set<string>();
+      for (const event of existing) {
+        if (event.kind !== 'user_message' && event.kind !== 'assistant_message') continue;
+        if (event.messageId) known.add(event.messageId);
+        if ('providerMessageId' in event && event.providerMessageId) known.add(event.providerMessageId);
+      }
+      for (const item of historical) {
+        const ids = [item.messageId, 'providerMessageId' in item ? item.providerMessageId : undefined]
+          .filter((id): id is string => !!id);
+        if (ids.length && ids.every(id => !known.has(id))) {
+          historyGapAt = historyGapAt === undefined ? item.time : Math.min(historyGapAt, item.time);
+        }
+      }
+    }
+  }
   // Reload can lose or replace the page's turn id. The canonical message store keeps
   // the first exact owner of that stable assistant message through every revision.
   // Decide recovery from its committed result, never the replacement page's hint.
   // Only a turn already open before this batch qualifies; apply the end after all
   // observations so a newer turn or an explicit verdict cannot be overwritten.
   const recoverableTurns = new Set(live?.openTurns);
+  // A completion accompanied by a blocking provider access limit is not a genuine final:
+  // the page flag would never mark it Goal-eligible, and the completed-boundary path below
+  // must not mint an obligation the limit then preserves as recovery authority.
+  const accessLimitedTurns = new Set<string>();
+  for (const item of observations) {
+    if (item.kind === 'chat_error' && item.blocking === true && item.turnId) accessLimitedTurns.add(item.turnId);
+  }
+  // The boundary path below is for a fast final whose turn_end rode in the same batch: the
+  // page had no scan in which both the final and its completed end were visible together.
+  // A final arriving in a later batch without the page's flag was seen by the page and not
+  // marked Goal-eligible there, so it must not mint here either.
+  const batchCompletedEnds = new Set<string>();
+  for (const item of observations) {
+    if (item.kind === 'turn_end' && item.outcome === 'completed' && item.turnId) batchCompletedEnds.add(item.turnId);
+  }
   let recoveredFinal: { turnId: string; time: number; seq: number; origin: number; native: boolean } | undefined;
   let terminalFinalAt: number | undefined;
 
@@ -3018,12 +3064,19 @@ async function recordChatObservationsNow(
             seq: written.event.finalContentSeq ?? written.event.origin ?? written.event.seq,
             origin: written.event.origin ?? written.event.seq, native: Boolean(written.event.providerMessageId) };
         }
+        const completedBoundary = uncertainEnd?.kind === 'turn_end' && uncertainEnd.outcome === 'completed'
+          && uncertainEnd.turnId ? uncertainEnd : undefined;
+        const completedBoundaryEligible = !!completedBoundary && batchCompletedEnds.has(completedBoundary.turnId!) && !accessLimitedTurns.has(completedBoundary.turnId!) && (completedBoundary.turnId === canonicalTurn ||
+          completedBoundary.turnId === effectiveTurn ||
+          (!!turns && !!effectiveTurn && responseTurnId(turns, effectiveTurn) === responseTurnId(turns, completedBoundary.turnId!)) ||
+          (!!turns && !!canonicalTurn && responseTurnId(turns, canonicalTurn) === responseTurnId(turns, completedBoundary.turnId!)));
         if (
           !rejectedRetracted &&
           written.event.kind === 'assistant_message' &&
-          written.event.goalEligible === true &&
+          (written.event.goalEligible === true || completedBoundaryEligible) &&
           state === 'final' &&
-          written.event.messageId
+          written.event.messageId &&
+          !goalCandidates.some(candidate => candidate.replyId === written.event.messageId)
         ) {
           goalCandidates.push({
             replyId: written.event.messageId,
@@ -3234,6 +3287,23 @@ async function recordChatObservationsNow(
           ...(item.detail ? { detail: item.detail } : {}),
           ...(item.continued === true ? { continued: true as const } : {})
         });
+        // A completed end is itself Goal evidence (#2283): a fast tool-less final may never carry
+        // the page's goalEligible flag, but the durable final + completed boundary is enough.
+        // The page flag remains sufficient, never necessary.
+        if (item.outcome === 'completed' && item.continued !== true && !accessLimitedTurns.has(item.turnId)) {
+          const finals = await readRecentEvents(sessionId, 256, { kinds: ['assistant_message'] });
+          const final = finals.findLast((event): event is Extract<SessionEvent, { kind: 'assistant_message' }> =>
+            event.kind === 'assistant_message' && event.final === true && !!event.messageId &&
+            (event.turnId === item.turnId ||
+              (!!item.providerMessageId && event.providerMessageId === item.providerMessageId)));
+          if (final?.messageId && !goalCandidates.some(candidate => candidate.replyId === final.messageId)) {
+            goalCandidates.push({
+              replyId: final.messageId,
+              turnId: final.turnId ?? item.turnId,
+              eventSeq: final.origin ?? final.seq
+            });
+          }
+        }
         // Anchor the response before closing it, even when no tool has run yet. Its next
         // continued turn may be the first place ChatGPT starts a hidden tool workflow.
         if (live?.turnId === item.turnId && item.outcome === 'completed' && item.continued === true) {
@@ -3322,6 +3392,16 @@ async function recordChatObservationsNow(
     stored++;
   }
   if (recoveredGoalSeen && live) live.lastTurnOutcome = 'completed';
+  if (historyGapAt !== undefined) {
+    await appendEvent(sessionId, {
+      time: historyGapAt,
+      source: 'app',
+      kind: 'note',
+      message: await storeText(sessionId,
+        'History may be incomplete: this page was adopted after a gap, and turns written in ChatGPT while no page was attached may be missing from this record.', 4000)
+    }).catch(() => undefined);
+    stored++;
+  }
   notifyExtensionChanged(sessionId);
   return { sessionId, stored, activity, goalCandidates };
 }
@@ -3537,7 +3617,8 @@ export function rebindConversation(sessionId: string, fromConversationId: string
     lastTurnStartedAt: null,
     turnRequestIds: new Set<string>(),
     endedTurn: null,
-    pageTools: new Map()
+    pageTools: new Map(),
+    lastObservedAt: Date.now()
   });
   lastActiveSessionId = sessionId;
   notifyChanged(sessionId);

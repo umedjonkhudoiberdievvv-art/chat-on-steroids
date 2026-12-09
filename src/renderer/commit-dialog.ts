@@ -52,6 +52,9 @@ export function initCommitDialog(api: Api, deps: { flow: () => CommitFlow | unde
   let progress: Step[] = [];
   let next: (() => Promise<void>) | null = null;
   const MAX_PR_TITLE = 256;
+  // The exact commit the commit step accepted; the push step acts on this, never on
+  // whatever HEAD happens to point at when it runs.
+  let accepted: { branch: string; commit: string } | null = null;
   let committedSubject = '';
   let committedBody = '';
 
@@ -179,11 +182,12 @@ export function initCommitDialog(api: Api, deps: { flow: () => CommitFlow | unde
   }
 
   async function push(then: 'pr' | 'stop'): Promise<void> {
+    if (!accepted) return;
     const session = generation;
     stepError.hidden = true;
     offer(null); doneClose.hidden = true;
     setStep({ key: 'push', state: 'working', text: () => t('Pushing…') });
-    const reply = await api.pushProject(projectId).catch(caught => ({ ok: false as const, error: caught instanceof Error ? caught.message : String(caught) }));
+    const reply = await api.pushProject(projectId, accepted!).catch(caught => ({ ok: false as const, error: caught instanceof Error ? caught.message : String(caught) }));
     if (session !== generation) return;
     if (!reply.ok) { stepFailed('push', () => t('Not pushed'), new Error(reply.error), () => push(then)); return; }
     setStep({ key: 'push', state: 'done', text: () => t('Pushed {0} to {1}', [reply.data.branch, reply.data.remote]) });
@@ -238,10 +242,11 @@ export function initCommitDialog(api: Api, deps: { flow: () => CommitFlow | unde
       committedSubject = cut ? `${first.slice(0, MAX_PR_TITLE - 1).join('')}…` : first.join('');
       committedBody = [cut ? `…${first.slice(MAX_PR_TITLE - 1).join('')}` : '', rest.join('\n').trim()].filter(Boolean).join('\n\n');
       const count = chosen.size;
+      accepted = { branch: reply.data.branch, commit: reply.data.commit };
       progress = [];
       stepError.hidden = true;
       showDone();
-      setStep({ key: 'commit', state: 'done', text: () => tn('Committed {0} file as {1} on {2}', 'Committed {0} files as {1} on {2}', count, [count, reply.data.commit, reply.data.branch]) });
+      setStep({ key: 'commit', state: 'done', text: () => tn('Committed {0} file as {1} on {2}', 'Committed {0} files as {1} on {2}', count, [count, reply.data.commit.slice(0, 7), reply.data.branch]) });
       if (chosenFlow === 'ask-push') offer({ label: t('Push'), run: () => push('stop') }, true);
       else if (chosenFlow === 'pr') await push('pr');
       else offer(null);
@@ -277,6 +282,7 @@ export function initCommitDialog(api: Api, deps: { flow: () => CommitFlow | unde
     open(id: string) {
       projectId = id;
       busy = false;
+      accepted = null;
       progress = [];
       form.hidden = false;
       done.hidden = true;

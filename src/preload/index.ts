@@ -305,7 +305,8 @@ const api = {
   commitState: (projectId: string) => call<CommitState>('projectCommit:state', { projectId }),
   commitProject: (request: { projectId: string; message: string; paths: string[]; newBranch?: string; expectedToken: string }) =>
     call<{ commit: string; branch: string }>('projectCommit:commit', request),
-  pushProject: (projectId: string) => call<{ branch: string; remote: string; tracking: boolean }>('projectCommit:push', { projectId }),
+  pushProject: (projectId: string, accepted: { branch: string; commit: string }) =>
+    call<{ branch: string; remote: string; tracking: boolean }>('projectCommit:push', { projectId, branch: accepted.branch, commit: accepted.commit }),
   createPullRequest: (projectId: string, title: string, body: string) =>
     call<{ url: string; via: 'gh' | 'existing' | 'browser' }>('projectCommit:pullRequest', { projectId, title, body }),
   setCommitFlow: (flow: CommitFlow) => call<boolean>('projectCommit:flow', { flow }),

@@ -200,7 +200,12 @@ function oneWorktreeChangeAtATime<T>(commonDir: string, change: () => Promise<T>
 async function runGit(cwd: string, args: readonly string[], maxBytes = MAX_GIT_BYTES): Promise<GitResult> {
   const executable = gitExecutable();
   return new Promise((resolve, reject) => {
-    const child = spawn(executable, [...args], {
+    // A repository-controlled fsmonitor command runs during ordinary status/diff reads too.
+    // Disable it (and repository hooks) for every worktree Git call, not only for the mutations
+    // guarded by safeGitArgs, whose later core.hooksPath still wins where an owned hooks
+    // directory is required.
+    const child = spawn(executable, ['-c', 'core.fsmonitor=false', '-c',
+      `core.hooksPath=${process.platform === 'win32' ? 'NUL' : '/dev/null'}`, ...args], {
       cwd, env: cleanGitEnvironment(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe']
     });
     const stdout: Buffer[] = [], stderr: Buffer[] = [];

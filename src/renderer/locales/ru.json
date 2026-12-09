@@ -2533,6 +2533,7 @@
   "Archive worker chats in ChatGPT when their task is done": "Архивировать чаты воркеров в ChatGPT, когда их задача выполнена",
   "Goal paused": "Цель приостановлена",
   "ChatGPT gave the same answer three times in a row, so Goal stopped asking. Open the chat to continue.": "ChatGPT трижды подряд дал один и тот же ответ, поэтому Цель перестала спрашивать. Откройте чат, чтобы продолжить.",
+  "ChatGPT only declared completion or waiting, so Goal stopped asking. Open the chat to continue.": "ChatGPT лишь заявлял о завершении или ожидании, поэтому Цель перестала спрашивать. Откройте чат, чтобы продолжить.",
   "Keep awake while a chat works": "Не давать уснуть, пока чат работает",
   "Stops the computer from going to sleep, so long runs keep going. Some Windows laptops still sleep once the screen turns off; for those, choose “The computer and screen”.": "Не даёт компьютеру уйти в сон, чтобы долгие запуски продолжались. Некоторые ноутбуки с Windows всё равно засыпают, когда гаснет экран; для них выберите «Компьютер и экран».",
   "The computer": "Компьютер",

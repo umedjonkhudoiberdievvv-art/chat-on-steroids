@@ -281,6 +281,47 @@ async function conflictingFileDirectoryPaths(context: RepositoryContext, fromTre
   return skipped;
 }
 
+function restoreTempPath(real: string, kind: string): string {
+  return `${real}.cos-${kind}-${randomBytes(6).toString('hex')}`;
+}
+
+/**
+ * Publication below is by hard link, which either creates the destination or refuses
+ * because something newer is there. Probe that first, while nothing has moved: a
+ * filesystem without hard links fails the restore closed with the file untouched,
+ * rather than falling back to a rename that would clobber.
+ */
+async function assertHardLinkSupport(directory: string): Promise<void> {
+  const probe = restoreTempPath(path.join(directory, 'probe'), 'link-probe');
+  const linked = `${probe}-linked`;
+  await fs.writeFile(probe, '', { flag: 'wx' });
+  try {
+    await fs.link(probe, linked);
+  } catch (error) {
+    throw new Error(`Hard links are not available here, so this file cannot be restored safely: ${error instanceof Error ? error.message : String(error)}`);
+  } finally {
+    await fs.rm(linked, { force: true }).catch(() => undefined);
+    await fs.rm(probe, { force: true }).catch(() => undefined);
+  }
+}
+
+/** Links `src` to `dst` only while `dst` is absent; false means a newer file kept that name. */
+async function linkNoClobber(src: string, dst: string): Promise<boolean> {
+  try {
+    await fs.link(src, dst);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'EEXIST') return false;
+    if (code === 'EPERM' && await fs.lstat(dst).then(() => true, () => false)) return false;
+    throw error;
+  }
+}
+
+async function restorePathExists(target: string): Promise<boolean> {
+  return fs.lstat(target).then(() => true, () => false);
+}
+
 /** Writes one file back only while its content still matches what `guardTree` captured. */
 async function restoreFile(context: RepositoryContext, fromTree: string, guardTree: string, relative: string):
   Promise<'restored' | CheckpointRestoreResult['skipped'][number]['reason']> {
@@ -302,22 +343,101 @@ async function restoreFile(context: RepositoryContext, fromTree: string, guardTr
   if (content) await fs.mkdir(path.dirname(target.real), { recursive: true });
   // Last check before the write: a file edited since the guard snapshot is left alone.
   if (await currentOid() !== observed) return 'changed';
-  if (!content) {
-    if (target.kind === 'file') {
-      await revalidateProjectFileTarget({ ...target, kind: 'file' });
-      await fs.rm(target.real);
-    }
-    return 'restored';
-  }
-  const previousMode = target.kind === 'file' ? (await fs.stat(target.real)).mode & 0o777 : 0o644;
-  const mode = wanted!.mode === '100755' ? previousMode | 0o111 : previousMode & ~0o111;
-  const temporary = `${target.real}.cos-restore-${randomBytes(6).toString('hex')}`;
+  if (!content && target.kind !== 'file') return 'restored';
+  await assertHardLinkSupport(path.dirname(target.real));
+
+  // No-clobber publication: stage the restored bytes, quarantine the current file and
+  // hash that exact moved file. Only the guarded bytes may be replaced; a mismatch is
+  // a newer external edit, which goes back under its own name by hard link (never a
+  // rename over whatever now lives there) and the restore reports 'changed'. The
+  // staged bytes publish the same way, so a file created in the gap keeps its name.
+  let targetReal = target.real;
+  let mode = 0o644;
+  const staged = content ? restoreTempPath(target.real, 'restore') : null;
+  let quarantine: string | null = null;
+  let quarantineMoved = false;
+  let outcome: 'restored' | 'changed' | null = null;
   try {
-    await fs.writeFile(temporary, content.stdout, { flag: 'wx', mode });
-    await fs.rename(temporary, target.real);
-    await fs.chmod(target.real, mode).catch(() => undefined);
-  } finally { await fs.rm(temporary, { force: true }).catch(() => undefined); }
-  return 'restored';
+    if (content) {
+      const previous = target.kind === 'file' ? await fs.stat(target.real).catch(() => null) : null;
+      const previousMode = previous ? previous.mode & 0o777 : 0o644;
+      mode = wanted!.mode === '100755' ? previousMode | 0o111 : previousMode & ~0o111;
+      await fs.writeFile(staged!, content.stdout, { flag: 'wx', mode });
+    }
+    if (observed !== null) {
+      const current = await projectRestoreTarget(context.projectId, relative);
+      if (current.kind !== 'file') {
+        outcome = 'changed';
+      } else {
+        targetReal = current.real;
+        await revalidateProjectFileTarget({ ...current, kind: 'file' });
+        quarantine = restoreTempPath(current.real, 'quarantine');
+        try {
+          await fs.rename(current.real, quarantine);
+          quarantineMoved = true;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+            quarantine = null;
+            outcome = 'changed';
+          } else throw error;
+        }
+        if (!outcome) {
+          let movedOid: string;
+          try {
+            movedOid = await hashFile(git, repoPath, quarantine!);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+              outcome = 'changed';
+              movedOid = observed;
+            } else throw error;
+          }
+          if (!outcome && movedOid !== observed) {
+            if (await linkNoClobber(quarantine!, targetReal)) {
+              await fs.rm(quarantine!, { force: true }).catch(() => undefined);
+              quarantineMoved = false;
+            }
+            outcome = 'changed';
+          } else if (!outcome && !content) {
+            // Deleting is publishing absence: a file at the name now is a newer edit.
+            outcome = await restorePathExists(targetReal) ? 'changed' : 'restored';
+          }
+        }
+      }
+    } else {
+      const now = await projectRestoreTarget(context.projectId, relative);
+      if (now.kind !== null) outcome = 'changed';
+      else targetReal = now.real;
+    }
+    if (!outcome && content) {
+      if (await linkNoClobber(staged!, targetReal)) {
+        await fs.chmod(targetReal, mode).catch(() => undefined);
+        outcome = 'restored';
+      } else {
+        outcome = 'changed';
+      }
+    }
+  } catch (error) {
+    // Fail closed without losing the moved file: put it back if its name is free,
+    // and leave the quarantine copy in place if it is not.
+    if (quarantineMoved && quarantine) {
+      try {
+        if (await linkNoClobber(quarantine, targetReal)) {
+          await fs.rm(quarantine, { force: true }).catch(() => undefined);
+          quarantineMoved = false;
+        }
+      } catch { /* Keep the quarantine file; the error below reports the failure. */ }
+    }
+    throw error;
+  } finally {
+    if (staged) await fs.rm(staged, { force: true }).catch(() => undefined);
+    // The quarantine name is removed once its content is back under the target name,
+    // replaced by the published bytes, deleted as intended, or superseded by a newer
+    // file that kept the target name. After a throw it stays: it may be the only copy.
+    if (quarantine && (!quarantineMoved || outcome !== null)) {
+      await fs.rm(quarantine, { force: true }).catch(() => undefined);
+    }
+  }
+  return outcome ?? 'restored';
 }
 
 /**

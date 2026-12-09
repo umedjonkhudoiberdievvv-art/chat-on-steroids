@@ -5759,6 +5759,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     'ack'
   ]);
   const run = async () => {
+    // Pairing, disconnecting, forcing an overwrite and the sign-in transfer are the popup's
+    // alone: a content document (or any other extension context) asking for them is refused
+    // before the handler runs. Status stays available to our own documents, never to a
+    // foreign extension's sender id.
+    const popupOnly = new Set(['pair', 'unpair', 'overwriteNow', 'tabStatus', 'cos_sign_in_transfer']);
+    const fromPopup = !!sender && sender.id === chrome.runtime.id && !sender.tab &&
+      sender.url === chrome.runtime.getURL('popup.html');
+    if (popupOnly.has(message.type) && !fromPopup) return { ok: false, error: 'popup_only_refused' };
+    if (message.type === 'status' && !(sender && sender.id === chrome.runtime.id)) {
+      return { ok: false, error: 'sender_refused' };
+    }
     let source = null;
     if (owned.has(message.type)) {
       source = await authorizeDocument(sender, message);

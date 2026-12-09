@@ -20,6 +20,7 @@
  * as the virtual directory Electron would otherwise present.
  */
 
+import { randomUUID } from 'node:crypto';
 import type { Stats } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import nodePath from 'node:path';
@@ -248,9 +249,53 @@ export function decodeFileText(bytes: Buffer): string {
   }
 }
 
-/** `DirectFileSystem::write_file`. */
+/**
+ * `DirectFileSystem::write_file`, published only after the replacement is complete.
+ *
+ * A direct write opens an existing destination with O_TRUNC, so an ENOSPC error can leave the
+ * caller with neither the old nor the new content. Stage beside the destination, flush and close
+ * it, then rename. Resolving an existing link first preserves DirectFileSystem's write-through
+ * behaviour; a dangling link is refused rather than being replaced by a plain file.
+ */
 export async function writeFile(path: string, contents: Buffer | string): Promise<void> {
-  await rawPromises.writeFile(path, contents);
+  const chosen = await rawPromises.lstat(path).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  const destination = chosen?.isSymbolicLink() ? await rawPromises.realpath(path) : path;
+  const original = await rawPromises.stat(destination).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  const temporary = nodePath.join(
+    nodePath.dirname(destination),
+    `.${nodePath.basename(destination)}.cos-${randomUUID()}.tmp`
+  );
+  let staged: Stats | null = null;
+  try {
+    const handle = await rawPromises.open(temporary, 'wx', (original?.mode ?? 0o666) & 0o7777);
+    try {
+      staged = await handle.stat();
+      await handle.writeFile(contents);
+      // Creation mode is subject to umask; restore all of the original file's permission bits.
+      if (original && process.platform !== 'win32') await handle.chmod(original.mode & 0o7777);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rawPromises.rename(temporary, destination);
+    staged = null;
+  } finally {
+    if (staged) {
+      // Do not remove an unrelated file if a hostile filesystem actor replaced the temporary path.
+      const owned = staged;
+      await rawPromises.lstat(temporary).then(async current => {
+        if (current.isFile() && !current.isSymbolicLink() && current.dev === owned.dev && current.ino === owned.ino) {
+          await rawPromises.unlink(temporary);
+        }
+      }).catch(() => undefined);
+    }
+  }
 }
 
 /** `DirectFileSystem::create_directory`. */

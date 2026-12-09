@@ -5,23 +5,26 @@ import { UnifiedExecProcessManager } from '../src/main/codex/unified-exec.js';
 // manager, unread buffer, collection loop and completion behavior without a native console.
 const pty = vi.hoisted(() => ({
   data: null as ((data: string) => void) | null,
-  exit: null as ((event: { exitCode: number }) => void) | null
+  exit: null as ((event: { exitCode: number }) => void) | null,
+  deferKillExit: false,
+  pid: 0
 }));
 vi.mock('node-pty', () => ({
   default: { spawn: () => ({
-    pid: 0,
+    get pid() { return pty.pid; },
     onData: (listener: (data: string) => void) => { pty.data = listener; },
     onExit: (listener: (event: { exitCode: number }) => void) => { pty.exit = listener; },
     write: () => {},
     resize: () => {},
-    kill: () => { pty.exit?.({ exitCode: 0 }); }
+    // A ConPTY handle that is not ready yet queues kill() instead of firing it now.
+    kill: () => { if (!pty.deferKillExit) pty.exit?.({ exitCode: 0 }); }
   }) }
 }));
 
 let manager: UnifiedExecProcessManager;
 const truncationPolicy = { kind: 'tokens' as const, tokens: 10_000 };
-beforeEach(() => { pty.data = null; pty.exit = null; manager = new UnifiedExecProcessManager(1_000); });
-afterEach(async () => { await manager.terminateAllProcesses(); });
+beforeEach(() => { pty.data = null; pty.exit = null; pty.deferKillExit = false; pty.pid = 0; manager = new UnifiedExecProcessManager(1_000); });
+afterEach(async () => { pty.deferKillExit = false; await manager.terminateAllProcesses(); });
 
 it('drains each PTY chunk once without suppressing a newly emitted screen repaint', async () => {
   const processId = manager.allocateProcessId();
@@ -101,4 +104,25 @@ it('shows output that arrives just after a PTY exits before the exit line', asyn
   pty.data!('last line\r\n');
   await vi.waitFor(() => expect(events).toContain('exit 0'), { timeout: 3_000 });
   expect(events).toEqual(['data last line', 'exit 0']);
+});
+
+it('waits for the real PTY exit on terminate instead of inventing one while ConPTY is not ready', async () => {
+  // pid stays 0 and kill() is only queued: the handle reports no process yet, so there
+  // is nothing terminateProcessTree could act on and no exit to synthesize from.
+  pty.deferKillExit = true;
+  const processId = manager.allocateProcessId();
+  await manager.execCommand({
+    command: ['fixture-pty'], shellType: 'bash', hookCommand: 'not-ready terminate',
+    processId, yieldTimeMs: 1, maxOutputTokens: undefined, truncationPolicy,
+    cwd: process.cwd(), displayCwd: '/fixture', env: {}, tty: true
+  });
+  let settled = false;
+  const terminating = manager.terminateProcess(processId).then(value => { settled = true; return value; });
+  await new Promise(resolve => setTimeout(resolve, 80));
+  expect(settled).toBe(false);
+  expect(manager.listProcesses().map(row => row.processId)).toContain(processId);
+  pty.exit!({ exitCode: 0 });
+  await expect(terminating).resolves.toBe(true);
+  expect(settled).toBe(true);
+  expect(manager.listProcesses().map(row => row.processId)).not.toContain(processId);
 });

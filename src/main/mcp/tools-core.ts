@@ -824,7 +824,7 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
           const server = dir.remote;
           const shell = server
             ? SERVER_SHELL
-            : input.shell === undefined ? defaultUserShell() : getShellByModelProvidedPath(input.shell, dir.real);
+            : input.shell === undefined ? defaultUserShell() : getShellByModelProvidedPath(input.shell, dir.real, getConfig().commandAllowlist.enabled);
           if (!shell) {
             return fail(
               `SHELL_NOT_FOUND: the explicitly requested shell ${JSON.stringify(input.shell)} could not be resolved. ` +
@@ -2011,16 +2011,34 @@ async function runParsedPatch(
     };
   }
 
-  let rollbackSnapshots: Map<string, PatchRollbackSnapshot> | null = null;
-  if (caps !== undefined) {
-    try {
-      rollbackSnapshots = await capturePatchRollbackSnapshots(resolution);
-    } catch (error) {
-      return { result: fail(friendlyError(error)), content: null, exitCode: null };
-    }
+  // Both entry points take the same bounded rollback snapshot: interception from
+  // exec_command grants shell-equivalent mutation, so its partial failure owes the
+  // same restore (and the same bound) as the standalone tool.
+  let rollbackSnapshots: Map<string, PatchRollbackSnapshot>;
+  try {
+    rollbackSnapshots = await capturePatchRollbackSnapshots(resolution);
+  } catch (error) {
+    return { result: fail(friendlyError(error)), content: null, exitCode: null };
   }
 
   await checkpointBeforePatch([...resolution.virtualPaths.keys()]);
+  // The checkpoint can take seconds; an external save in that window makes both the
+  // verified hunks and the snapshot describe bytes the file no longer has. Refuse
+  // before applying rather than let a later rollback restore over that newer edit.
+  try {
+    for (const [real, snapshot] of rollbackSnapshots) {
+      const current = await readOptionalPatchBytes(real, resolution.fs);
+      if (!samePatchState(current, snapshot.bytes)) {
+        return {
+          result: fail(`apply_patch verification failed: ${safePatchOutput(`${snapshot.virtual} changed after verification; the patch was not applied`, resolution)}`),
+          content: null,
+          exitCode: null
+        };
+      }
+    }
+  } catch (error) {
+    return { result: fail(friendlyError(error)), content: null, exitCode: null };
+  }
   const execution = await executeApplyPatch({
     patch: effectiveArgs.patch,
     cwd: effectiveBase.real,
@@ -2029,7 +2047,7 @@ async function runParsedPatch(
     fs: resolution.fs
   });
   let rollbackNote = '';
-  if (execution.exitCode !== 0 && rollbackSnapshots !== null) {
+  if (execution.exitCode !== 0) {
     const rollback = await rollbackFailedPatch(rollbackSnapshots, execution.delta, resolution.fs);
     rollbackNote = rollback.note;
   }

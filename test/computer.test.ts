@@ -153,7 +153,7 @@ try {
   ConvertTo-Json -InputObject $result -Compress
 } finally { $bitmap.Dispose() }
 `);
-    const { stdout } = await promisify(execFile)('powershell.exe', ['-NoProfile', '-NonInteractive', '-File', probe, picture, samples],
+    const { stdout } = await promisify(execFile)('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', probe, picture, samples],
       { windowsHide: true, timeout: 15_000, maxBuffer: 8_192 });
     const colors = JSON.parse(stdout.trim()) as Array<{ r: number; g: number; b: number }>;
     expect(colors).toHaveLength(points.length);

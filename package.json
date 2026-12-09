@@ -14,7 +14,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "verify": "npm run verify:ci",
-    "verify:ci": "npm run rg && npm run verify:privacy && npm run verify:notices && npm run typecheck && node -e \"require('electron')\" && vitest run --exclude test/mcp-shutdown.test.ts --exclude test/computer.test.ts && vitest run --maxWorkers=1 test/computer.test.ts test/mcp-shutdown.test.ts",
+    "verify:ci": "npm run rg && npm run verify:privacy && npm run verify:notices && npm run typecheck && npm run build && node -e \"require('electron')\" && vitest run --exclude test/mcp-shutdown.test.ts --exclude test/computer.test.ts && vitest run --maxWorkers=1 test/computer.test.ts test/mcp-shutdown.test.ts",
     "verify:notices": "node scripts/generate-third-party-notices.mjs --check && node scripts/package-native-sources.mjs --check",
     "verify:privacy": "node scripts/verify-public-history.mjs",
     "verify:ui": "node scripts/verify-ui.mjs",
@@ -69,7 +69,7 @@
     "node-pty": "1.2.0-beta.18",
     "pdfjs-dist": "^6.5.438",
     "quickjs-emscripten-core": "0.32.0",
-    "sharp": "0.35.4",
+    "sharp": "^0.35.4",
     "smol-toml": "1.9.1",
     "tree-sitter": "0.25.1",
     "tree-sitter-bash": "0.25.1",
@@ -90,5 +90,8 @@
     "typescript": "^7.0.2",
     "vite": "^7.3.8",
     "vitest": "^5.1.2"
+  },
+  "overrides": {
+    "tar": "8.1.6"
   }
 }

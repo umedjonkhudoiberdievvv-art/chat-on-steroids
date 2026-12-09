@@ -2495,6 +2495,7 @@
   "Archive worker chats in ChatGPT when their task is done": "Arquivar os chats dos workers no ChatGPT quando a tarefa terminar",
   "Goal paused": "Goal pausado",
   "ChatGPT gave the same answer three times in a row, so Goal stopped asking. Open the chat to continue.": "O ChatGPT deu a mesma resposta três vezes seguidas, então o Goal parou de perguntar. Abra o chat para continuar.",
+  "ChatGPT only declared completion or waiting, so Goal stopped asking. Open the chat to continue.": "O ChatGPT apenas declarou conclusão ou espera, então o Goal parou de perguntar. Abra o chat para continuar.",
   "Keep awake while a chat works": "Manter ativo enquanto um chat trabalha",
   "Stops the computer from going to sleep, so long runs keep going. Some Windows laptops still sleep once the screen turns off; for those, choose “The computer and screen”.": "Impede que o computador entre em suspensão, para que execuções longas continuem. Alguns notebooks com Windows suspendem mesmo assim quando a tela apaga; para eles, escolha “O computador e a tela”.",
   "The computer": "O computador",

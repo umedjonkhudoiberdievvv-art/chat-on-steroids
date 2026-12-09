@@ -622,8 +622,12 @@ it.each(['immediate', 'deferred'] as const)('keeps the prior transcript inert un
     expect(timeline.hasAttribute('inert')).toBe(false);
     expect(timeline.hasAttribute('aria-busy')).toBe(false);
     expect(w.document.getElementById('timelineEmpty')!.hidden).toBe(true);
-  });
-});
+  }, { timeout: 30_000 });
+  // Booting the full renderer several times with deferred detail/control reads is heavy on a
+  // loaded machine; the 30 s suite default can expire before the final paint, with or without
+  // a retry. Give this integration test room instead of hiding a real hang: the inner waits
+  // still fail fast on a condition that never becomes true.
+}, 120_000);
 
 it.each(['failed', 'empty', 'new-chat'] as const)('retires retained rows after a %s destination without a welcome flash', async outcome => {
   const rows: SessionEvent[] = [{ seq: 1, time: T0, source: 'extension', kind: 'user_message', messageId: 'a', message: text('Previous chat') }];

@@ -1,9 +1,10 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 const mocks = vi.hoisted(() => ({
-  spawn: vi.fn(), workspace: vi.fn(), project: vi.fn(), command: true,
+  spawn: vi.fn(), workspace: vi.fn(), project: vi.fn(), command: true, terminateTree: vi.fn(() => Promise.resolve()),
   pty: { onData: vi.fn(), onExit: vi.fn(), pause: vi.fn(), resume: vi.fn(), write: vi.fn(), resize: vi.fn(), kill: vi.fn() }
 }));
 vi.mock('node-pty', () => ({ spawn: mocks.spawn }));
+vi.mock('../src/main/exec.js', () => ({ terminateProcessTree: mocks.terminateTree }));
 vi.mock('../src/main/projects.js', () => ({ projectWorkspace: mocks.workspace, getProject: mocks.project }));
 vi.mock('../src/main/config.js', () => ({ getConfig: () => ({}), effectiveCapabilities: () => ({ command: mocks.command }) }));
 vi.mock('../src/main/codex/shell.js', () => ({ defaultUserShell: () => ({ shellPath: 'shell', shellType: 'bash' }) }));
@@ -84,6 +85,23 @@ it('lets shutdown wait for a closed shell\'s exit, bounded, so ConPTY is not tor
   expect(Date.now() - started).toBeLessThan(1_000);
   (mocks.pty.onExit.mock.calls[1]![0] as (event: { exitCode: number }) => void)({ exitCode: 0 });
   await expect(workspaceTerminalsExited(10)).resolves.toBeUndefined();
+});
+
+it('kills the shell process tree on close when the pty has a pid, and still owes the exit', async () => {
+  resetWorkspaceTerminalExitsForTests();
+  (mocks.pty as { pid?: number }).pid = 4321;
+  try {
+    const service = new WorkspaceTerminals(vi.fn(), '/home');
+    await service.create('one', null, 80, 24);
+    service.close('one');
+    expect(mocks.pty.kill).toHaveBeenCalled();
+    expect(mocks.terminateTree).toHaveBeenCalledWith(4321, true);
+    // The owed-exit promise still resolves from the real onExit, not from the tree kill.
+    (mocks.pty.onExit.mock.calls[0]![0] as (event: { exitCode: number }) => void)({ exitCode: 0 });
+    await expect(workspaceTerminalsExited(100)).resolves.toBeUndefined();
+  } finally {
+    (mocks.pty as { pid?: number }).pid = undefined;
+  }
 });
 
 // #1469: a project on a server opens its terminal there, through the person's own ssh, in the

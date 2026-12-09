@@ -325,6 +325,8 @@ function run(opts: RunOptions): Promise<ExecResult> {
     let truncated = false;
     let timedOut = false;
     let settled = false;
+    let exitCode: number | null = null;
+    let drainTimer: NodeJS.Timeout | null = null;
 
     const collect = (chunks: Buffer[], chunk: Buffer, current: number): number => {
       const room = MAX_OUTPUT_BYTES - current;
@@ -351,14 +353,23 @@ function run(opts: RunOptions): Promise<ExecResult> {
     const timer = setTimeout(() => {
       timedOut = true;
       if (child.pid !== undefined) killTree(child.pid);
+      // `close` waits for stdio as well as the leader. An orphaned grandchild can inherit those
+      // pipes and hold them open after the leader and its killable tree are gone. Give ordinary
+      // close-based draining a bounded grace, then abandon the pipes rather than the result.
+      drainTimer = setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        finish(exitCode);
+      }, 1_000);
     }, opts.timeoutMs);
 
-    const finish = (exitCode: number | null): void => {
+    const finish = (code: number | null): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (drainTimer) clearTimeout(drainTimer);
       resolve({
-        exitCode,
+        exitCode: code,
         stdout: Buffer.concat(out).toString('utf8'),
         stderr: Buffer.concat(err).toString('utf8'),
         truncated,
@@ -367,10 +378,14 @@ function run(opts: RunOptions): Promise<ExecResult> {
       });
     };
 
+    child.on('exit', (code) => {
+      exitCode = code;
+    });
     child.on('error', (error) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (drainTimer) clearTimeout(drainTimer);
       resolve({
         exitCode: null,
         stdout: '',

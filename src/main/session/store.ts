@@ -507,7 +507,7 @@ function emptySummary(id: string, title: string, conversationId: string | null):
  * flush is what the surrounding code's word "atomically" has always implied.
  */
 async function writeFileDurably(file: string, contents: string): Promise<void> {
-  const handle = await fs.open(file, 'w');
+  const handle = await fs.open(file, 'w', 0o600);
   try {
     await handle.writeFile(contents, 'utf8');
     await handle.sync();

@@ -362,6 +362,102 @@ it('skips a file-to-folder checkpoint swap before confirmation and leaves the fi
   expect(await fs.readFile(path.join(root, 'a'), 'utf8')).toBe('current file\n');
 });
 
+it('does not apply a patch when a target changes after verification, during checkpoint capture', async () => {
+  await fs.writeFile(path.join(root, 'app.ts'), 'export const value = 2;\n');
+  const real = projectGit.withTemporaryIndex;
+  // The editor saves the file while the turn checkpoint is being read: the rollback
+  // snapshot and the verified patch both describe the pre-save bytes.
+  vi.spyOn(projectGit, 'withTemporaryIndex').mockImplementation(async (work) => {
+    await fs.writeFile(path.join(root, 'app.ts'), 'export const value = 2;\n// external edit during checkpoint\n');
+    return real(work);
+  });
+  const result = await applyPatch(editApp('export const value = 2;', 'export const value = 3;'));
+  expect(result.isError).toBe(true);
+  expect(JSON.stringify(result)).toContain('changed after verification');
+  expect(await fs.readFile(path.join(root, 'app.ts'), 'utf8')).toBe('export const value = 2;\n// external edit during checkpoint\n');
+});
+
+it('leaves a newer external edit alone instead of publishing over it during a restore update', async () => {
+  const id = await checkpointNow();
+  await fs.writeFile(path.join(root, 'app.ts'), 'export const value = 2;\n');
+  const { revision } = await compare(`${CHECKPOINT_REF_PREFIX}${id}`);
+  const target = path.join(root, 'app.ts');
+  const realRename = fs.rename.bind(fs);
+  let injected = false;
+  // The editor saves between the restore's last content check and its publication:
+  // the file the restore then moves aside is the editor's, not the guarded one.
+  vi.spyOn(fs, 'rename').mockImplementation((async (...args: unknown[]) => {
+    const [src] = args;
+    if (!injected && String(src) === target) {
+      injected = true;
+      await fs.writeFile(target, 'export const value = 99; // external\n');
+    }
+    return (realRename as (...a: unknown[]) => Promise<void>)(...args);
+  }) as typeof fs.rename);
+
+  const result = await restoreCheckpoint(projectId, id, ['app.ts'], revision, async () => true);
+  expect(result.restored).toEqual([]);
+  expect(result.skipped).toEqual([{ path: 'app.ts', reason: 'changed' }]);
+  expect(await fs.readFile(target, 'utf8')).toBe('export const value = 99; // external\n');
+});
+
+it('does not publish a recreated file over one created while restoring it', async () => {
+  const id = await checkpointNow();
+  await fs.rm(path.join(root, 'kept.txt'));
+  const { revision } = await compare(`${CHECKPOINT_REF_PREFIX}${id}`);
+  const target = path.join(root, 'kept.txt');
+  const realLink = fs.link.bind(fs);
+  let injected = false;
+  vi.spyOn(fs, 'link').mockImplementation((async (...args: unknown[]) => {
+    const [, dst] = args;
+    if (!injected && String(dst) === target) {
+      injected = true;
+      await fs.writeFile(target, 'created elsewhere\n');
+    }
+    return (realLink as (...a: unknown[]) => Promise<void>)(...args);
+  }) as typeof fs.link);
+
+  const result = await restoreCheckpoint(projectId, id, ['kept.txt'], revision, async () => true);
+  expect(result.restored).toEqual([]);
+  expect(result.skipped).toEqual([{ path: 'kept.txt', reason: 'changed' }]);
+  expect(await fs.readFile(target, 'utf8')).toBe('created elsewhere\n');
+});
+
+it('leaves a newer external edit alone instead of deleting it during a restore delete', async () => {
+  const id = await checkpointNow();
+  const target = path.join(root, 'added.txt');
+  await fs.writeFile(target, 'added by the turn\n');
+  const { revision } = await compare(`${CHECKPOINT_REF_PREFIX}${id}`);
+  const realRename = fs.rename.bind(fs);
+  let injected = false;
+  vi.spyOn(fs, 'rename').mockImplementation((async (...args: unknown[]) => {
+    const [src] = args;
+    if (!injected && String(src) === target) {
+      injected = true;
+      await fs.writeFile(target, 'external edit\n');
+    }
+    return (realRename as (...a: unknown[]) => Promise<void>)(...args);
+  }) as typeof fs.rename);
+
+  const result = await restoreCheckpoint(projectId, id, ['added.txt'], revision, async () => true);
+  expect(result.restored).toEqual([]);
+  expect(result.skipped).toEqual([{ path: 'added.txt', reason: 'changed' }]);
+  expect(await fs.readFile(target, 'utf8')).toBe('external edit\n');
+});
+
+it('fails closed and leaves the file intact when hard links are unsupported', async () => {
+  const id = await checkpointNow();
+  await fs.writeFile(path.join(root, 'app.ts'), 'export const value = 2;\n');
+  const { revision } = await compare(`${CHECKPOINT_REF_PREFIX}${id}`);
+  vi.spyOn(fs, 'link').mockRejectedValue(Object.assign(new Error('operation not permitted'), { code: 'EPERM' }));
+
+  const result = await restoreCheckpoint(projectId, id, ['app.ts'], revision, async () => true);
+  expect(result.restored).toEqual([]);
+  expect(result.skipped).toEqual([{ path: 'app.ts', reason: 'failed' }]);
+  expect(await fs.readFile(path.join(root, 'app.ts'), 'utf8')).toBe('export const value = 2;\n');
+  expect((await fs.readdir(root)).filter(name => name.includes('.cos-'))).toEqual([]);
+});
+
 it('restores nothing when a file changes while the undo checkpoint is taken', async () => {
   const id = await checkpointNow();
   await fs.writeFile(path.join(root, 'app.ts'), 'export const value = 2;\n');

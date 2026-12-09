@@ -2,7 +2,7 @@
 
 `sources.json` maps each archive to its URL, version, applicable OS and SHA-256. Verify
 `SHA256SUMS.txt` before extracting. Keep embedded subprojects and notices. Source retains
-its original licenses. The application consumes the published sharp 0.35.4/@img binaries
+its original licenses. The application consumes the published sharp 0.35.6/@img binaries
 without modifying their machine code. Windows and Unix use different dependency versions
 even though both report libvips 8.18.6. The inventory retains earlier source versions
 as an inclusive set; use the current build revisions below and each target's versions.json.

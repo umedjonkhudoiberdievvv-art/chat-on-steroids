@@ -2423,6 +2423,7 @@
   "Archive worker chats in ChatGPT when their task is done": "タスクが完了したワーカーのチャットを ChatGPT でアーカイブする",
   "Goal paused": "ゴールを一時停止しました",
   "ChatGPT gave the same answer three times in a row, so Goal stopped asking. Open the chat to continue.": "ChatGPT が 3 回続けて同じ回答をしたため、ゴールは問いかけをやめました。続けるにはチャットを開いてください。",
+  "ChatGPT only declared completion or waiting, so Goal stopped asking. Open the chat to continue.": "ChatGPT は完了または待機を宣言するだけで進展がなかったため、ゴールは問いかけをやめました。続けるにはチャットを開いてください。",
   "Keep awake while a chat works": "チャットの作業中はスリープさせない",
   "Stops the computer from going to sleep, so long runs keep going. Some Windows laptops still sleep once the screen turns off; for those, choose “The computer and screen”.": "コンピューターがスリープしないようにして、長い実行を続けます。一部の Windows ノート PC は画面が消えるとスリープします。その場合は「コンピューターと画面」を選んでください。",
   "The computer": "コンピューター",

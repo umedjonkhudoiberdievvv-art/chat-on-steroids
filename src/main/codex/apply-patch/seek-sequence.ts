@@ -8,6 +8,14 @@
 
 import type { ApplyPatchFileUpdateMode } from './mode.js';
 
+/** The first two locations when a non-exact match does not identify one unambiguous edit. */
+export class AmbiguousSequenceError extends Error {
+  constructor(matches: readonly [number, number]) {
+    super(`fuzzy match is ambiguous at lines ${matches[0] + 1} and ${matches[1] + 1}`);
+    this.name = 'AmbiguousSequenceError';
+  }
+}
+
 /**
  * Attempt to find the sequence of `pattern` lines within `lines` beginning at or after `start`.
  * Returns the starting index of the match or `null` if not found. Matches are attempted with
@@ -41,7 +49,8 @@ export function seekSequence(
   }
 
   const last = lines.length - pattern.length;
-  const scan = (matches: (line: string, patternLine: string) => boolean): number | null => {
+  const scan = (matches: (line: string, patternLine: string) => boolean, unique = false): number | null => {
+    let found: number | null = null;
     for (let index = searchStart; index <= last; index++) {
       let ok = true;
       for (let offset = 0; offset < pattern.length; offset++) {
@@ -50,27 +59,33 @@ export function seekSequence(
           break;
         }
       }
-      if (ok) return index;
+      if (ok) {
+        // Exact matching retains upstream's first-match behavior. A fuzzy match may choose only
+        // after the whole search range has shown that no second location can explain the patch.
+        if (!unique) return index;
+        if (found !== null) throw new AmbiguousSequenceError([found, index]);
+        found = index;
+      }
     }
-    return null;
+    return found;
   };
 
   // Exact match first.
   const exact = scan((line, patternLine) => line === patternLine);
   if (exact !== null) return exact;
 
-  // Then rstrip match.
-  const rstripped = scan((line, patternLine) => line.trimEnd() === patternLine.trimEnd());
+  // Then rstrip match. Unlike exact matching, a fuzzy tier must identify one unique location.
+  const rstripped = scan((line, patternLine) => line.trimEnd() === patternLine.trimEnd(), true);
   if (rstripped !== null) return rstripped;
 
   // Finally, trim both sides to allow more lenience.
-  const trimmed = scan((line, patternLine) => line.trim() === patternLine.trim());
+  const trimmed = scan((line, patternLine) => line.trim() === patternLine.trim(), true);
   if (trimmed !== null) return trimmed;
 
   // Final, most permissive pass: match after normalising common Unicode punctuation to its ASCII
   // equivalent, so a diff authored in plain ASCII still applies to a file containing typographic
   // dashes or quotes. This mirrors the fuzzy behaviour of `git apply`.
-  return scan((line, patternLine) => normalise(line) === normalise(patternLine));
+  return scan((line, patternLine) => normalise(line) === normalise(patternLine), true);
 }
 
 /** The substitutions Codex applies before its final, most permissive comparison. */

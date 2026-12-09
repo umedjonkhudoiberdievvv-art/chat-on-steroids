@@ -25,6 +25,72 @@ it('replaces a file whole and leaves no temporary file beside it', async () => {
   expect(await readdir(dir)).toEqual(['chat.html']);
 });
 
+it('syncs the temporary file before rename and the containing directory afterward', async () => {
+  const target = path.join(dir, 'chat.html');
+  await writeFile(target, 'old');
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  Object.defineProperty(process, 'platform', { ...platform, value: 'linux' });
+  try {
+    const events: string[] = [];
+    const realOpen = fsp.open.bind(fsp);
+    vi.spyOn(fsp, 'open').mockImplementation(async (file, flags, mode) => {
+      if (String(file) === dir) {
+        events.push('open directory');
+        return {
+          sync: async () => { events.push('sync directory'); },
+          close: async () => { events.push('close directory'); }
+        } as unknown as Awaited<ReturnType<typeof realOpen>>;
+      }
+      events.push('open temporary');
+      const handle = await realOpen(file, flags, mode);
+      const sync = handle.sync.bind(handle);
+      vi.spyOn(handle, 'sync').mockImplementation(async () => {
+        events.push('sync temporary');
+        await sync();
+      });
+      const close = handle.close.bind(handle);
+      vi.spyOn(handle, 'close').mockImplementation(async () => {
+        events.push('close temporary');
+        await close();
+      });
+      return handle;
+    });
+    const realRename = fsp.rename.bind(fsp);
+    vi.spyOn(fsp, 'rename').mockImplementation(async (from, to) => {
+      events.push('rename');
+      await realRename(from, to);
+    });
+
+    await replaceFile(target, 'new', 'HTML export');
+
+    expect(events).toEqual([
+      'open temporary', 'sync temporary', 'close temporary',
+      'rename', 'open directory', 'sync directory', 'close directory'
+    ]);
+    expect(await readFile(target, 'utf8')).toBe('new');
+  } finally {
+    Object.defineProperty(process, 'platform', platform);
+  }
+});
+
+it('keeps the old file and removes the temporary file when syncing fails', async () => {
+  const target = path.join(dir, 'chat.html');
+  await writeFile(target, 'old');
+  const realOpen = fsp.open.bind(fsp);
+  vi.spyOn(fsp, 'open').mockImplementation(async (file, flags, mode) => {
+    const handle = await realOpen(file, flags, mode);
+    vi.spyOn(handle, 'sync').mockRejectedValue(Object.assign(new Error('injected sync failure'), { code: 'EIO' }));
+    return handle;
+  });
+  const rename = vi.spyOn(fsp, 'rename');
+
+  await expect(replaceFile(target, 'new', 'HTML export')).rejects.toMatchObject({ code: 'EIO' });
+
+  expect(rename).not.toHaveBeenCalled();
+  expect(await readFile(target, 'utf8')).toBe('old');
+  expect(await readdir(dir)).toEqual(['chat.html']);
+});
+
 it('keeps the old file when the replacement cannot be put in place, and logs why', async () => {
   // A folder cannot be renamed over by a file, so the write fails after the temporary file exists.
   const target = path.join(dir, 'taken');

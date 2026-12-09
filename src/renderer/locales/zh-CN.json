@@ -2423,6 +2423,7 @@
   "Archive worker chats in ChatGPT when their task is done": "任务完成后在 ChatGPT 中归档工作者聊天",
   "Goal paused": "目标已暂停",
   "ChatGPT gave the same answer three times in a row, so Goal stopped asking. Open the chat to continue.": "ChatGPT 连续三次给出相同的回答，因此目标停止了追问。打开聊天以继续。",
+  "ChatGPT only declared completion or waiting, so Goal stopped asking. Open the chat to continue.": "ChatGPT 只宣布完成或等待，因此目标停止了追问。打开聊天以继续。",
   "Keep awake while a chat works": "聊天工作时保持唤醒",
   "Stops the computer from going to sleep, so long runs keep going. Some Windows laptops still sleep once the screen turns off; for those, choose “The computer and screen”.": "阻止电脑进入睡眠，让长时间运行继续。部分 Windows 笔记本在屏幕关闭后仍会睡眠；对于这类电脑，请选择“电脑和屏幕”。",
   "The computer": "电脑",
