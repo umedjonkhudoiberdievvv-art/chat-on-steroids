@@ -2274,8 +2274,13 @@ export async function readRecentEventsWithSummary(
 ): Promise<{ summary: SessionSummary; events: SessionEvent[] } | null> {
   assertSessionId(sessionId);
   await settleSessionWrites(sessionId);
+  // A session that is opening right now would make the snapshot below stale by the time the
+  // journal is scanned; wait for it like readAuthoritativeSummary does.
+  const becomingLive = opening.get(sessionId);
+  if (becomingLive) await becomingLive;
   const live = open.get(sessionId);
   const snapshot = live ? null : await readDurableSnapshot(sessionId);
+  if (snapshot?.reconciled && (attachmentCatalog || attachmentCatalogLoading)) publishAttachmentSummary(snapshot.summary);
   const summary = live?.summary ?? snapshot?.summary ?? null;
   if (!summary) {
     if (await sessionDirectoryMissing(sessionId)) return null;
