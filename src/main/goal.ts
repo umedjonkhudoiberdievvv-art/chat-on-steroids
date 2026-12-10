@@ -791,7 +791,7 @@ async function publishGoalReplyAcceptance(input: GoalReplyAcceptInput, active: b
     for (let revision = 0; revision < 8; revision++) {
       const current = goalReplies.get(conversationId);
       const abandon = (): void => { if (wrote) persistGoalRepliesSoon(); };
-      if (current?.replyId === input.replyId || (current && current.eventSeq > input.eventSeq)) return abandon();
+      if (current?.replyId === replyId || (current && current.eventSeq > input.eventSeq)) return abandon();
       // A row somebody removed while this acceptance waited (a withdrawn silence reply) stays removed.
       if (!current && hadRow) return abandon();
       // A concurrent handler already consumed this exact reply; do not reopen it as pending.
