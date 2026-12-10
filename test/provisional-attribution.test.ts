@@ -546,13 +546,13 @@ it('logs a lost recording context during asset preparation before filing the cal
   const entered = new Promise<void>(resolve => { enter = resolve; });
   let release!: () => void;
   const released = new Promise<void>(resolve => { release = resolve; });
-  const write = fs.writeFile.bind(fs);
+  const rename = fs.rename.bind(fs);
   let held = false;
-  vi.spyOn(fs, 'writeFile').mockImplementation(async (...args) => {
-    if (!held && String(args[0]).includes(source) && String(args[0]).includes(`${path.sep}assets${path.sep}`)) {
+  vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+    if (!held && String(to).includes(source) && String(to).includes(`${path.sep}assets${path.sep}`)) {
       held = true; enter(); await released;
     }
-    return write(...args);
+    return rename(from, to);
   });
   const recording = record('lost-context', captureRecordingContext(Date.now()), 'overflow result\n'.repeat(30_000));
   try {

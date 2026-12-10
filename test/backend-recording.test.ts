@@ -78,10 +78,10 @@ it('slow result preparation keeps its session order while another session record
   const id = await sessionForConversation('conv-prepare');
   await sessionForConversation('conv-independent');
   const reached = gate(); const release = gate();
-  const writeFile = fs.writeFile.bind(fs);
-  const spy = vi.spyOn(fs, 'writeFile').mockImplementation(async (target, ...args) => {
-    if (String(target).includes(`${path.sep}assets${path.sep}`)) { reached.resolve(); await release.promise; }
-    return writeFile(target, ...args);
+  const rename = fs.rename.bind(fs);
+  const spy = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+    if (String(to).includes(`${path.sep}assets${path.sep}`)) { reached.resolve(); await release.promise; }
+    return rename(from, to);
   });
   const first = recordToolCall({ ...call('prepare-first', 'conv-prepare'), args: { order: 1 }, content: [{ type: 'text', text: 'result '.repeat(3_000) }] });
   let second: ReturnType<typeof recordToolCall> | undefined;

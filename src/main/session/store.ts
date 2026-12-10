@@ -51,6 +51,7 @@ import { agentPlanSchema, agentPlanUpdateSchema, MAX_AGENT_PLAN_BYTES, type Agen
 import { turnTrace, type TurnTrace } from '../../shared/turn-trace.js';
 import { sameUserRequest, USER_REQUEST_LIMITS, userRequestSchema, userRequestsFileSchema, type UserRequest } from '../../shared/user-requests.js';
 import { getConfig } from '../config.js';
+import { publishFileDurably } from '../durable.js';
 import { logError, logInfo, logWarn } from '../logger.js';
 
 /**
@@ -506,10 +507,11 @@ function emptySummary(id: string, title: string, conversationId: string | null):
  * lost metadata, because a zero-length meta.json is no longer a projection of anything. The
  * flush is what the surrounding code's word "atomically" has always implied.
  */
-async function writeFileDurably(file: string, contents: string): Promise<void> {
+async function writeFileDurably(file: string, contents: string | Buffer): Promise<void> {
   const handle = await fs.open(file, 'w', 0o600);
   try {
-    await handle.writeFile(contents, 'utf8');
+    if (typeof contents === 'string') await handle.writeFile(contents, 'utf8');
+    else await handle.writeFile(contents);
     await handle.sync();
   } finally {
     await handle.close();
@@ -901,8 +903,10 @@ async function writeCanonicalMessage(id: string, key: string, event: CanonicalEv
     throw new Error('Canonical message is too large');
   }
   try {
-    await fs.writeFile(tmp, text, 'utf8');
-    await fs.rename(tmp, target);
+    // The shard is the only copy of the message. `writeFile` then `rename` publishes the name
+    // before the bytes are on disk, so a power loss can leave an empty shard that the read
+    // side then skips as unreadable - a silently lost message.
+    await publishFileDurably(tmp, target, text, { mode: 0o600 });
   } finally {
     await fs.rm(tmp, { force: true }).catch(() => undefined);
   }
@@ -4493,12 +4497,20 @@ export async function writeAsset(
     const dir = path.join(sessionDir(sessionId), 'assets');
     await fs.mkdir(dir, { recursive: true });
     const target = path.join(dir, id);
-    try {
-      await fs.stat(target);
+    const existing = await fs.lstat(target).catch((err: NodeJS.ErrnoException) => {
+      if (err.code === 'ENOENT') return null;
+      throw err;
+    });
+    if (existing?.isFile() && existing.size === data.length) {
       assetWrittenEpoch.set(localAssetKey(sessionId, id), admittedAt);
       return { id, mimeType, bytes: data.length };
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    }
+    if (existing) {
+      // A crash or a full disk can leave a short (or non-file) object at the content-addressed
+      // name. Existence alone is not proof of completeness: a later identical write must not
+      // accept those bytes as the whole asset.
+      await fs.rm(target, { recursive: true, force: true });
+      invalidateAssetUsage(sessionId);
     }
     const used = await sessionAssetBytesOnDisk(sessionId);
     const globalUsed = await globalAssetBytesOnDisk();
@@ -4507,15 +4519,18 @@ export async function writeAsset(
       setRecordingStoreFull(true);
       throw new Error(GLOBAL_ASSET_QUOTA_EXCEEDED);
     }
+    const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
     try {
-      await fs.writeFile(target, data, { flag: 'wx' });
+      // Write under a private name and only publish it once the bytes are on the device.
+      await writeFileDurably(tmp, data);
+      await fs.rename(tmp, target);
       // A successful write, not merely an attempted write, re-arms the full-session warning.
       sessionOverflowQuotaWarned.delete(sessionId);
       sessionAssetUsage.set(sessionId, used + data.length);
       globalAssetUsage = globalUsed + data.length;
       setRecordingStoreFull(false);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+    } finally {
+      await fs.rm(tmp, { force: true }).catch(() => undefined);
     }
     assetWrittenEpoch.set(localAssetKey(sessionId, id), admittedAt);
     return { id, mimeType, bytes: data.length };
@@ -5096,6 +5111,8 @@ export async function readAsset(
   if (!/^[0-9a-f]{8,64}\.(png|jpg|txt|bin)$/.test(assetId)) return null;
   try {
     const file = path.join(sessionDir(sessionId), 'assets', assetId);
+    // lstat, not stat: an asset name must never resolve through a link to a file outside the store.
+    if (!(await fs.lstat(file)).isFile()) return null;
     if (maxBytes === undefined) return await fs.readFile(file);
     if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) return null;
     const handle = await fs.open(file, 'r');
@@ -5166,9 +5183,14 @@ export async function saveHandoff(handoff: Handoff): Promise<void> {
   const dir = path.join(sessionDir(handoff.sessionId), 'handoffs');
   await fs.mkdir(dir, { recursive: true });
   const target = path.join(dir, `${handoff.id}.json`);
-  const tmp = `${target}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(handoff, null, 2), 'utf8');
-  await fs.rename(tmp, target);
+  const tmp = `${target}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    // The continuation commits its WAL record after this file: a rename that outlives the
+    // bytes would strand a committed resume with a handoff it cannot read back.
+    await publishFileDurably(tmp, target, JSON.stringify(handoff, null, 2), { mode: 0o600 });
+  } finally {
+    await fs.rm(tmp, { force: true }).catch(() => undefined);
+  }
 }
 
 export async function readHandoff(sessionId: string, handoffId: string): Promise<Handoff | null> {

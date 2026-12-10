@@ -95,12 +95,12 @@ it('retains the writable empty bucket while an admitted call is still preparing 
   const bucket = (await indexedSessions()).find(session => session.title === 'Unattributed activity')!;
   prove('known', target);
   const entered = gate(); const release = gate();
-  const write = fs.writeFile.bind(fs);
-  vi.spyOn(fs, 'writeFile').mockImplementation(async (...args) => {
-    if (String(args[0]).includes(bucket.id) && String(args[0]).includes(`${path.sep}assets${path.sep}`)) {
+  const rename = fs.rename.bind(fs);
+  vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+    if (String(to).includes(bucket.id) && String(to).includes(`${path.sep}assets${path.sep}`)) {
       entered.resolve(); await release.promise;
     }
-    return write(...args);
+    return rename(from, to);
   });
   const pending = record(undefined, 'large result '.repeat(20_000));
   try {
