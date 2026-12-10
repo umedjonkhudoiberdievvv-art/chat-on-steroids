@@ -29,7 +29,7 @@ function release(change: { manifest?: object; stamp?: string | null; omit?: stri
     browser_specific_settings: { gecko: { id: 'companion@chatonsteroids.app' } } })), 'META-INF/cose.sig': strToU8('signature') });
   const updates = Buffer.from(JSON.stringify({ addons: { 'companion@chatonsteroids.app': { updates: [{
     version: change.updatesVersion ?? '2.1.21',
-    update_link: `https://github.com/totec448-spec/chat-on-steroids/releases/download/v${change.updatesRelease ?? change.updatesVersion ?? '2.1.21'}/Chat-On-Steroids-Firefox.xpi`,
+    update_link: `https://github.com/umedjonkhudoiberdievvv-art/chat-on-steroids/releases/download/v${change.updatesRelease ?? change.updatesVersion ?? '2.1.21'}/Chat-On-Steroids-Firefox.xpi`,
     update_hash: `sha256:${change.updatesHash ?? createHash('sha256').update(xpi).digest('hex')}` }] } } }));
   const sums: string[] = [];
   for (const name of RELEASE_FILES) {

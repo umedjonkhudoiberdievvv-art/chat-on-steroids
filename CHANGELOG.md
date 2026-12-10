@@ -9,8 +9,8 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
-## [Unreleased] — Full-audit hardening of 2.1.59
-A review of the 2.1.59 tree fixed correctness and hardening gaps across sessions, Goal, durable writes, file patching, process handling, the bridge and the installer. No new feature changes the normal flow; the notes below are the complete set of changes in this branch.
+## [2.1.60] — Full-audit hardening and upstream synchronization
+A review of the 2.1.59 tree fixed correctness and hardening gaps across sessions, Goal, durable writes, file patching, process handling, the bridge and the installer, and the fork now carries the upstream fixes that apply to it. No new feature changes the normal flow; the notes below are the complete set of changes in this release.
 
 ### 🔒 Security
 - **The companion bridge only answers a loopback Host.** A request whose `Host` is not `127.0.0.1`, `localhost` or `::1` is refused with `403 forbidden_host` (DNS-rebinding shape), and a web-page `OPTIONS` preflight gets `403` without an echoed `Access-Control-Allow-Origin`.
@@ -31,8 +31,15 @@ A review of the 2.1.59 tree fixed correctness and hardening gaps across sessions
 - **#2364 — Retry needs a fresh positive bridge status.** A stale (>120 s) or missing status no longer triggers an automatic Retry.
 - **#2357 — Goal drafts are fenced after completion.** Anti-repeat no longer depends only on byte-identical answers; a pause during helper generation cannot keep an already typed draft alive.
 - **#2391 — an unconfirmed Send no longer poisons the composer.** The terminal/undelivered predicate covers the three residual paths (generic page failure, user cancel, double `SEND_NOT_TAKEN`) without depending on an error string.
-- **#2284 — a dead page cannot hold a turn open.** A turn is live only while that exact turn was observed recently, not merely while a holder tab is polling.
+- **#2284 — a dead page cannot hold a turn open.** A turn is live only while that exact turn was observed recently, not merely while a holder tab is polling. Upstream's Stop fix (#2425) is included as well.
 - **#2303 — timeline residency is bounded.** A hard cap limits retained rows even while the scroll is parked at the top, so a long stream no longer grows the DOM without bound.
+- **#2440 — an unconfirmed message can be retired, and is never resent.** A person can dismiss a queued message whose delivery was never confirmed, from the timeline or the Control API (`dismiss: true`); the row is marked dismissed with its reason and the chat is unblocked. A message that may have reached ChatGPT is not cancelled as if it had not, and a replay id is never sent again.
+- **#2442 — a native hard-length notice belongs to its conversation.** The notice is recorded with the conversation that produced it instead of leaking into another chat's timeline.
+- **#2446 — a bounded handoff brief keeps its critical sections and code fences.** The middle of a long brief is shortened without cutting a fenced block in half or dropping the task, constraints and current state.
+- **#2425 — Stop ends a turn no browser page holds.** A stuck open turn no longer keeps the chat busy forever; the given-up path checks that the turn's activity and tools have expired.
+- **#2438 — a ChatGPT Project opens from the new sidebar.** The native Project entry is found in the current interface as well as the old one.
+- **#2449 — no console window flashes on Windows.** The vendored `codex.exe` is launched without opening a terminal window.
+- **#2399 / #2400 — less repeated work in the extension and the renderer.** Computed styles and turn scans are cached with invalidation, and controls refreshes in the same tick share one read instead of queuing two.
 - **Patch application is atomic and rolls back.** File updates write a temporary file, sync it and rename it; every apply path takes rollback snapshots, so an ENOSPC or a concurrent change cannot leave a silently half-written file.
 - **A command timeout always settles.** `exec` resolves after the deadline even when a grandchild inherited stdout and keeps the pipe open.
 - **Ambiguous fuzzy matches are refused.** The seek sequence counts matches instead of patching the first duplicate.
@@ -43,9 +50,11 @@ A review of the 2.1.59 tree fixed correctness and hardening gaps across sessions
 - **Durable writes survive power loss.** The file and its directory are synced before rename in `durable.ts`/`replace-file.ts`, including Goal replies and outbox claims.
 
 ### 🔧 For developers
+- **The update channel is this fork's own releases.** The updater, the release page link and the extension/Firefox update links point at `umedjonkhudoiberdievvv-art/chat-on-steroids`, so an automatic update cannot replace this fork with an upstream build. The updater still verifies GitHub's release metadata and the release's `SHA256SUMS.txt`.
 - **sharp is 0.35.6** (libvips 1.3.5), with the native-source inventory and component notices updated.
 - **`verify:ci` runs `npm run build`** so a bundling break fails the gate instead of only the release matrix.
 - **Test timing is less load-sensitive.** The quick-Disconnecting test freezes the clock while it proves the 1.1 s hold, the heavy timeline integration test has a budget for slow runners, and Windows plugin-runtime cleanup retries an `EBUSY` rmdir.
+- **App and extension are 2.1.60.**
 
 ## [2.1.59] — A steadier Compact & Resume, sends that no longer block the chat, a menu in the built-in browser, and renames that reach ChatGPT
 Compact & Resume no longer stalls on a restored handoff or a repeated journal entry, a message whose delivery was never confirmed stops blocking the chat, pages of the built-in browser get a right-click menu, and an opt-in setting renames the open ChatGPT chat with yours.

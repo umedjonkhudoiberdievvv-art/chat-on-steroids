@@ -4224,5 +4224,8 @@
   "Right-click in the built-in browser": "Clic droit dans le navigateur intégré",
   "Pages in the built-in browser now have a menu to cut, copy, paste and select, and to copy links and images.": "Les pages du navigateur intégré ont maintenant un menu pour couper, copier, coller et sélectionner, et pour copier les liens et les images.",
   "Renames reach ChatGPT": "Le renommage atteint ChatGPT",
-  "An opt-in setting renames the open ChatGPT chat when you rename it here.": "Un réglage facultatif renomme le chat ChatGPT ouvert quand il est renommé ici."
+  "An opt-in setting renames the open ChatGPT chat when you rename it here.": "Un réglage facultatif renomme le chat ChatGPT ouvert quand il est renommé ici.",
+  "Dismiss unconfirmed message": "Abandonner le message non confirmé",
+  "It was not confirmed as delivered. Retiring it will never resend it.": "La livraison n'a pas été confirmée. L'abandonner ne le renverra jamais.",
+  "Dismissed by the person: delivery was never confirmed. It will not be resent.": "Abandonné par la personne : la livraison n'a jamais été confirmée. Il ne sera pas renvoyé."
 }

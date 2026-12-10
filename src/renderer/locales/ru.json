@@ -4309,5 +4309,8 @@
   "Right-click in the built-in browser": "Правый клик во встроенном браузере",
   "Pages in the built-in browser now have a menu to cut, copy, paste and select, and to copy links and images.": "Страницы встроенного браузера теперь имеют меню: вырезать, копировать, вставить, выделить, а также копировать ссылки и изображения.",
   "Renames reach ChatGPT": "Переименование доходит до ChatGPT",
-  "An opt-in setting renames the open ChatGPT chat when you rename it here.": "Необязательная настройка переименовывает открытый чат в ChatGPT, когда его переименовывают здесь."
+  "An opt-in setting renames the open ChatGPT chat when you rename it here.": "Необязательная настройка переименовывает открытый чат в ChatGPT, когда его переименовывают здесь.",
+  "Dismiss unconfirmed message": "Убрать неподтверждённое сообщение",
+  "It was not confirmed as delivered. Retiring it will never resend it.": "Доставка не подтверждена. После удаления оно не будет отправлено повторно.",
+  "Dismissed by the person: delivery was never confirmed. It will not be resent.": "Убрано человеком: доставка не подтверждена. Повторно отправлено не будет."
 }

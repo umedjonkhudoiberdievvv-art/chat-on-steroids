@@ -50,7 +50,9 @@ import { logInfo, logWarn } from './logger.js';
 import { APP_VERSION } from './version.js';
 import { isNewer, type UpdateStatus } from '../shared/types.js';
 
-const REPO = 'totec448-spec/chat-on-steroids';
+// This installation is the user's fork. Updates must come from its own releases: the
+// upstream installer would replace the fork with a build that lacks these fixes.
+const REPO = 'umedjonkhudoiberdievvv-art/chat-on-steroids';
 const LATEST_RELEASE_API = `https://api.github.com/repos/${REPO}/releases/latest`;
 
 const CHECK_TIMEOUT_MS = 15_000;
