@@ -9,6 +9,24 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+## [2.1.61] — Durability and boundary fixes from the second audit
+A second review of the 2.1.60 tree closed the remaining Goal reply-ledger durability window, pinned text writes to the file the sandbox resolved, completed the IPC frame check and settled two background bridge tasks. No new feature, and no behavior change outside those paths.
+
+### 👉 After updating
+- Nothing to do. The app updates its bundled extension, which reloads itself.
+
+### 🔒 Security and durability
+- **A Goal reply is published only after it is durable.** Accepting a reply used to put its row into the shared ledger before the ledger was written, so a pickup or a draft could act on an obligation a restart would forget. The row is now staged against a bounded copy and published after the write; a concurrent ledger change is detected and rebased, and an acceptance that was superseded or deliberately removed is dropped. The other reply-ledger mutations keep their existing conditional rollback.
+- **Text writes cannot be redirected by a symlink swap.** `replaceTextFile` and `appendTextFile` re-checked the path before writing, but wrote later by path: a file replaced with a symlink in between sent the write outside the approved root. They now open the file first (`O_NOFOLLOW` where the platform has it) and write through that handle only after its device and inode match the path.
+- **Dictation requests are limited to the app's main frame.** `dictation:start` and `dictation:stop` compared only the sending window, unlike the central IPC wrapper; a subframe is now refused like another window.
+
+### 🐞 Fixed
+- **Two background tab releases settle instead of rejecting unhandled.** Retrying a waiting tab release, and releasing tabs after the ChatGPT page turned Goal or Loop off, could reject with nothing attached; the failure is now logged and the retry is not silently lost.
+
+### 🔧 For developers
+- App and extension are **2.1.61**.
+- The WSL roots test harness forwards stat options, so bigint identity checks run against the mocked WSL file.
+
 ## [2.1.60] — Full-audit hardening and upstream synchronization
 A review of the 2.1.59 tree fixed correctness and hardening gaps across sessions, Goal, durable writes, file patching, process handling, the bridge and the installer, and the fork now carries the upstream fixes that apply to it. This entry rolls up the previous fork-only audit of 2.1.59 (which was not released on its own) and the synchronized upstream work, plus the fixes made for this release. No new feature changes the normal flow; the notes below are the complete set of changes in 2.1.60.
 
