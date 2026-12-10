@@ -10,7 +10,7 @@ extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
 ## [2.1.61] — Durability and boundary fixes from the second audit
-A second review of the 2.1.60 tree closed the remaining Goal reply-ledger durability window, pinned text writes to the file the sandbox resolved, completed the IPC frame check and settled two background bridge tasks. No new feature, and no behavior change outside those paths.
+A second review of the 2.1.60 tree closed the remaining Goal reply-ledger durability window, pinned text writes to the file the sandbox resolved, completed the IPC frame check and settled two background bridge tasks. No new feature; the list below is the complete set of changes.
 
 ### 👉 After updating
 - Nothing to do. The app updates its bundled extension, which reloads itself.
@@ -18,6 +18,7 @@ A second review of the 2.1.60 tree closed the remaining Goal reply-ledger durabi
 ### 🔒 Security and durability
 - **A Goal reply is published only after it is durable.** Accepting a reply used to put its row into the shared ledger before the ledger was written, so a pickup or a draft could act on an obligation a restart would forget. The row is now staged against a bounded copy and published after the write; a concurrent ledger change is detected and rebased, and an acceptance that was superseded or deliberately removed is dropped. The other reply-ledger mutations keep their existing conditional rollback.
 - **Text writes cannot be redirected by a symlink swap.** `replaceTextFile` and `appendTextFile` re-checked the path before writing, but wrote later by path: a file replaced with a symlink in between sent the write outside the approved root. They now open the file first (`O_NOFOLLOW` where the platform has it) and write through that handle only after its device and inode match the path.
+- **A short write is finished, not reported as success.** The pinned text write trusted a single write call, which may persist fewer bytes than the buffer on a full disk or a quota. It now loops until every byte is written and fails if a write makes no progress.
 - **Dictation requests are limited to the app's main frame.** `dictation:start` and `dictation:stop` compared only the sending window, unlike the central IPC wrapper; a subframe is now refused like another window.
 
 ### 🐞 Fixed

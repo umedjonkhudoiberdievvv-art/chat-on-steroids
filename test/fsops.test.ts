@@ -292,13 +292,13 @@ describe('editTextFile', () => {
     const file = at('short-write.txt');
     await fs.writeFile(file, 'old\n', 'utf8');
     const open = fs.open.bind(fs);
+    let shortened = 0;
     vi.spyOn(fs, 'open').mockImplementation((async (...args: any[]) => {
       const handle = await (open as any)(...args);
       const write = handle.write.bind(handle);
-      let shortened = false;
       handle.write = async (buffer: any, offset: number, length: number, position: number | null) => {
-        if (!shortened && length > 1) {
-          shortened = true;
+        if (shortened < 2 && length > 1) {
+          shortened += 1;
           return write(buffer, offset, 1, position);
         }
         return write(buffer, offset, length, position);
@@ -307,10 +307,12 @@ describe('editTextFile', () => {
     }) as any);
     try {
       await replaceTextFile(file, 'new content\n');
+      expect(await fs.readFile(file, 'utf8')).toBe('new content\n');
+      await appendTextFile(file, 'tail\n');
+      expect(await fs.readFile(file, 'utf8')).toBe('new content\ntail\n');
     } finally {
       vi.restoreAllMocks();
     }
-    expect(await fs.readFile(file, 'utf8')).toBe('new content\n');
   });
 
   it('refuses to edit a binary file', async () => {

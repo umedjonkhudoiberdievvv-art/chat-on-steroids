@@ -744,7 +744,7 @@ export async function acceptGoalReplyNow(input: GoalReplyAcceptInput): Promise<v
       !await turnHasMcpCall(input.sessionId, input.conversationId, input.silenceSourceTurnId)) return;
   const superseded = (): boolean => {
     const latest = goalReplies.get(input.conversationId);
-    return latest?.replyId === input.replyId || (!!latest && latest.eventSeq > input.eventSeq);
+    return latest?.replyId === input.replyId.slice(0, 200) || (!!latest && latest.eventSeq > input.eventSeq);
   };
   if (superseded()) return;
   const active =

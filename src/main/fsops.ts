@@ -138,21 +138,25 @@ const MAX_DIFF_READ_BYTES = 8 * 1024 * 1024;
  * before the check.
  */
 async function openPinned(realPath: string, flags: number): Promise<FileHandle> {
+  const refuseLink = (err: unknown): FsOpError =>
+    new FsOpError('The path leads to a symbolic link or a link loop; refusing to write through it', { cause: err });
   let handle: FileHandle;
   try {
     handle = await fs.open(realPath, flags | (fsConstants.O_NOFOLLOW ?? 0), 0o666);
   } catch (err) {
-    // POSIX refuses a final symlink at open time with ELOOP; report it as the same domain
-    // error the identity check below throws, so callers see one refusal on every platform.
-    if ((err as NodeJS.ErrnoException).code === 'ELOOP') {
-      throw new FsOpError('The file changed while it was being written; refusing to follow the new path');
-    }
+    // POSIX refuses a final symlink at open time with ELOOP; report it as a domain error,
+    // like the identity check below, so callers see one refusal on every platform.
+    if ((err as NodeJS.ErrnoException).code === 'ELOOP') throw refuseLink(err);
     throw err;
   }
   try {
     const [byHandle, byPath] = await Promise.all([
       handle.stat({ bigint: true }),
-      fs.lstat(realPath, { bigint: true })
+      fs.lstat(realPath, { bigint: true }).catch((err: NodeJS.ErrnoException) => {
+        // A loop in a parent component reaches the check as ELOOP instead of a missing file.
+        if (err.code === 'ELOOP') throw refuseLink(err);
+        throw err;
+      })
     ]);
     if (!byPath.isFile() || byHandle.dev !== byPath.dev || byHandle.ino !== byPath.ino) {
       throw new FsOpError('The file changed while it was being written; refusing to follow the new path');
