@@ -222,6 +222,41 @@ it('marks the recording, chat, request and app rows as not applicable on a Dot p
   expect(start.why).toContain('Waiting for the first message');
 });
 
+// A toggle is one action over two stores: the popup's own preference and the worker that acts on it.
+it('keeps the overwrite toggle and its stored preference together when the worker cannot be reached', async () => {
+  const document = openPopup();
+  const win = popup!.window as any;
+  const stored: Record<string, unknown> = {};
+  win.chrome.storage.local.set = async (value: Record<string, unknown>) => { Object.assign(stored, value); };
+  win.chrome.runtime.sendMessage = async (message: { type: string }) => {
+    if (message.type === 'overwriteNow') throw new Error('worker restarting');
+    return null;
+  };
+  const toggle = document.getElementById('overwriteToggle') as HTMLInputElement;
+  toggle.checked = false;
+  toggle.dispatchEvent(new win.Event('change'));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(stored.renderStreamEnabled).toBe(false);
+  toggle.checked = true;
+  toggle.dispatchEvent(new win.Event('change'));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(toggle.checked).toBe(false);
+  expect(stored.renderStreamEnabled).toBe(false);
+});
+
+it('restores the durations toggle when its preference cannot be stored', async () => {
+  const document = openPopup();
+  const win = popup!.window as any;
+  win.chrome.storage.local.set = async () => { throw new Error('storage quota'); };
+  const toggle = document.getElementById('timeToggle') as HTMLInputElement;
+  toggle.checked = true;
+  toggle.dispatchEvent(new win.Event('change'));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(toggle.checked).toBe(false);
+});
+
 // 2026-11-01: a pairing call that fails left Try again / Connect disabled until the popup was reopened.
 it('enables Try again again when the pairing call fails', async () => {
   const document = openPopup();

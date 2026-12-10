@@ -41,6 +41,14 @@ describe('active ChatGPT rendering leases', () => {
     expect(control.owns(1)).toBe(false);
   });
 
+  it('retries the stored custody read after a transient storage failure instead of poisoning every later pass', async () => {
+    const { control, chrome, attached } = setup();
+    chrome.storage.session.get.mockRejectedValueOnce(new Error('transient storage failure'));
+    await expect(control.set('policy', [A])).rejects.toThrow('transient storage failure');
+    await control.set('policy', [A]);
+    expect([...attached]).toEqual([1]);
+  });
+
   it('keeps overlapping catalog/activity scopes until both owners release them', async () => {
     const { control, attached } = setup();
     await control.set('policy', [A]);

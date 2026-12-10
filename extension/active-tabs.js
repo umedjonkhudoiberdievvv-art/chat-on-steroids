@@ -15,7 +15,10 @@ export function createActiveTabs(chrome) {
     tab.url.length <= 4096 && /^https:\/\/(chatgpt\.com|chat\.openai\.com)\//.test(tab.url) && !tab.pendingUrl;
   const save = () => chrome.storage.session.set({ [KEY]: [...states.values(), ...retiring]
     .filter(s => s.attached || s.failed).map(s => ({ id: s.id, url: s.url, attached: s.attached, failed: s.failed === true })) });
-  const loaded = (async () => {
+  // The stored read only restores cleanup custody. A transient storage failure must not poison every
+  // later lease change for the rest of the worker's life, so a failed read is retried by the next pass.
+  let loaded = null;
+  const ensureLoaded = () => (loaded ??= (async () => {
     // Persisted attachment custody permits cleanup only. Fresh policy must earn a new lease.
     const stored = (await chrome.storage.session.get(KEY))[KEY];
     for (const tab of (Array.isArray(stored) ? stored : []).slice(0, 64)) {
@@ -23,7 +26,7 @@ export function createActiveTabs(chrome) {
       if (tab.attached) retiring.add({ id: tab.id, url: tab.url, attached: true });
       if (tab.failed) cancelled.set(tab.id, tab.url);
     }
-  })();
+  })().catch(error => { loaded = null; throw error; }));
   async function detach(state) {
     if (!state.attached) return;
     try { await within(chrome.debugger.detach({ tabId: state.id }), 'Detach'); }
@@ -68,7 +71,7 @@ export function createActiveTabs(chrome) {
   function sync() {
     if (syncing) { again = true; return syncing; }
     syncing = (async () => {
-      await loaded;
+      await ensureLoaded();
       let pending = null;
       do {
         again = false;

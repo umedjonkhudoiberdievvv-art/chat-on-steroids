@@ -638,14 +638,23 @@ $('overwriteToggle').addEventListener('change', async () => {
     // every known ChatGPT tab; there is deliberately no second "Overwrite now" button.
     if (overwriteEnabled) await chrome.runtime.sendMessage({ type: 'overwriteNow' });
   } catch {
+    // The toggle is one action over two stores: revert the checkbox and the stored preference together,
+    // so the next popup does not show a value the worker never ran.
     overwriteEnabled = previous;
     syncOverwrite();
+    await chrome.storage.local.set({ [RENDER_STREAM_KEY]: previous }).catch(() => undefined);
   }
 });
 
 $('timeToggle').addEventListener('change', async () => {
+  const previous = showTimes;
   showTimes = $('timeToggle').checked === true;
-  await chrome.storage.local.set({ [SHOW_TIMES_KEY]: showTimes });
+  try {
+    await chrome.storage.local.set({ [SHOW_TIMES_KEY]: showTimes });
+  } catch {
+    showTimes = previous;
+    $('timeToggle').checked = previous;
+  }
 });
 
 // Chrome sizes the popup to the page's height rounded down: a page 566.56 px tall got a 566 px
