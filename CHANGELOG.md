@@ -10,7 +10,10 @@ extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
 ## [2.1.60] — Full-audit hardening and upstream synchronization
-A review of the 2.1.59 tree fixed correctness and hardening gaps across sessions, Goal, durable writes, file patching, process handling, the bridge and the installer, and the fork now carries the upstream fixes that apply to it. No new feature changes the normal flow; the notes below are the complete set of changes in this release.
+A review of the 2.1.59 tree fixed correctness and hardening gaps across sessions, Goal, durable writes, file patching, process handling, the bridge and the installer, and the fork now carries the upstream fixes that apply to it. This entry rolls up the previous fork-only audit of 2.1.59 (which was not released on its own) and the synchronized upstream work, plus the fixes made for this release. No new feature changes the normal flow; the notes below are the complete set of changes in 2.1.60.
+
+### 👉 After updating
+- Nothing to do. The app updates its bundled extension, which reloads itself. If you run the unpacked extension from a checkout, reload it: several fixes of this release are in the extension.
 
 ### 🔒 Security
 - **The companion bridge only answers a loopback Host.** A request whose `Host` is not `127.0.0.1`, `localhost` or `::1` is refused with `403 forbidden_host` (DNS-rebinding shape), and a web-page `OPTIONS` preflight gets `403` without an echoed `Access-Control-Allow-Origin`.
@@ -19,7 +22,7 @@ A review of the 2.1.59 tree fixed correctness and hardening gaps across sessions
 - **Diagnostics keep the ntfy topic and server private.** Both are redacted like the other private settings instead of appearing in an attached report.
 - **Worker worktrees neutralize repository Git hooks and fsmonitor.** `core.hooksPath` and `core.fsmonitor` from the checkout cannot run during the app's own Git calls.
 - **POSIX state and logs are owner-only.** State directories are `0700`; state files, logs and crash files are `0600`.
-- **The secrets shield covers more credential shapes.** `Authorization: Bearer`/`Basic` headers and credentials embedded in URLs are redacted as well.
+- **The secrets shield covers more credential shapes.** `Authorization` headers (Bearer and Basic) and credentials embedded in URLs are redacted as well.
 - **The renderer has a CSP fallback.** The main window's policy is also declared in `<meta>` so a packaged `file://` load is not left without one when `onHeadersReceived` is not called.
 - **Release workflows keep no credentials.** Every checkout sets `persist-credentials: false`; privacy jobs fetch the full history they inspect.
 - **Extension handlers are sender-gated.** Popup-only pairing/status handlers and the MAIN-world listener check who they serve and where a message came from.
@@ -29,7 +32,7 @@ A review of the 2.1.59 tree fixed correctness and hardening gaps across sessions
 - **#2437 — an undelivered message stays honest in the transcript.** It is shown as offered/awaiting receipt rather than being published as a confirmed user turn.
 - **#2283 — a fast tool-less final mints its Goal obligation.** A completed `turn_end` plus the durable final is sufficient evidence even when the page flag was missed, and `settling` now carries a deadline instead of returning forever.
 - **#2364 — Retry needs a fresh positive bridge status.** A stale (>120 s) or missing status no longer triggers an automatic Retry.
-- **#2357 — Goal drafts are fenced after completion.** Anti-repeat no longer depends only on byte-identical answers; a pause during helper generation cannot keep an already typed draft alive.
+- **#2357 — Goal drafts are fenced after completion.** Anti-repeat no longer depends only on byte-identical answers; a pause during helper generation cannot keep an already typed draft alive. When Goal stops because ChatGPT only declared completion or waiting, the timeline now says so instead of leaving the stop unexplained.
 - **#2391 — an unconfirmed Send no longer poisons the composer.** The terminal/undelivered predicate covers the three residual paths (generic page failure, user cancel, double `SEND_NOT_TAKEN`) without depending on an error string.
 - **#2284 — a dead page cannot hold a turn open.** A turn is live only while that exact turn was observed recently, not merely while a holder tab is polling. Upstream's Stop fix (#2425) is included as well.
 - **#2303 — timeline residency is bounded.** A hard cap limits retained rows even while the scroll is parked at the top, so a long stream no longer grows the DOM without bound.
@@ -39,7 +42,8 @@ A review of the 2.1.59 tree fixed correctness and hardening gaps across sessions
 - **#2425 — Stop ends a turn no browser page holds.** A stuck open turn no longer keeps the chat busy forever; the given-up path checks that the turn's activity and tools have expired.
 - **#2438 — a ChatGPT Project opens from the new sidebar.** The native Project entry is found in the current interface as well as the old one.
 - **#2449 — no console window flashes on Windows.** The vendored `codex.exe` is launched without opening a terminal window.
-- **#2399 / #2400 — less repeated work in the extension and the renderer.** Computed styles and turn scans are cached with invalidation, controls refreshes in the same tick share one read, and a read left hanging for a previous chat no longer blocks the selected chat's controls.
+- **#2399 — the extension stops recomputing what the page has not changed.** Computed styles and the turn scan are reused until the DOM changes, with invalidation, so a busy ChatGPT page costs less per observation.
+- **#2400 — controls refreshes share one read, and a hung read cannot hold the next chat.** Refreshes queued in the same tick coalesce into one IPC read; a read left hanging for a previous chat is superseded when the selection changes instead of blocking the selected chat's controls.
 - **Patch application is atomic and rolls back.** File updates write a temporary file, sync it and rename it; every apply path takes rollback snapshots, so an ENOSPC or a concurrent change cannot leave a silently half-written file.
 - **A command timeout always settles.** `exec` resolves after the deadline even when a grandchild inherited stdout and keeps the pipe open.
 - **Ambiguous fuzzy matches are refused.** The seek sequence counts matches instead of patching the first duplicate.
@@ -52,9 +56,16 @@ A review of the 2.1.59 tree fixed correctness and hardening gaps across sessions
 ### 🔧 For developers
 - **The update channel is this fork's own releases.** The updater, the release page link and the extension/Firefox update links point at `umedjonkhudoiberdievvv-art/chat-on-steroids`, so an automatic update cannot replace this fork with an upstream build. The updater still verifies GitHub's release metadata and the release's `SHA256SUMS.txt`.
 - **sharp is 0.35.6** (libvips 1.3.5), with the native-source inventory and component notices updated.
+- **`tar` is pinned to 8.1.6** by an override.
+- **`SECURITY.md` describes the shipped surfaces.** It now documents the bridge's narrow authenticated `/settings` route and the control API's full action set, including Stop and the multi-agent worker broker.
 - **`verify:ci` runs `npm run build`** so a bundling break fails the gate instead of only the release matrix.
 - **Test timing is less load-sensitive.** The quick-Disconnecting test freezes the clock while it proves the 1.1 s hold, the heavy timeline integration test has a budget for slow runners, and Windows plugin-runtime cleanup retries an `EBUSY` rmdir.
 - **App and extension are 2.1.60.**
+
+### 🧪 Release verification
+- **The full suite passed on Windows x64.** 525 test files and 13,330 tests passed (200 skipped by platform), and the serial `computer` and `mcp-shutdown` suites added 30 passes; `tsc --noEmit` is clean.
+- **The dependency audit has no high or critical finding.** 11 moderate advisories remain in the development toolchain (electron-builder and its transitive packages).
+- **The installer was installed over 2.1.59 and launched.** The existing `config.json` and all 388 session files were preserved, and the bundled extension reloaded to 2.1.60.
 
 ## [2.1.59] — A steadier Compact & Resume, sends that no longer block the chat, a menu in the built-in browser, and renames that reach ChatGPT
 Compact & Resume no longer stalls on a restored handoff or a repeated journal entry, a message whose delivery was never confirmed stops blocking the chat, pages of the built-in browser get a right-click menu, and an opt-in setting renames the open ChatGPT chat with yours.
