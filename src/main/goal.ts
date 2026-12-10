@@ -485,18 +485,22 @@ export const GOAL_REPLY_TTL_MS = 12 * 60 * 60_000;
 const MAX_GOAL_REPLIES = 200;
 
 /** Retires expired pickups and caps the stable-final ledger to its newest conversations. */
-function boundGoalReplies(now: number): void {
-  for (const reply of goalReplies.values()) {
+function boundGoalRepliesIn(rows: Map<string, GoalReplyObligation>, now: number): void {
+  for (const reply of rows.values()) {
     // Expiry revokes automatic pickup authority; it does not erase the exact final assistant
     // identity. A later deliberate On may re-arm that tombstone, while leaving it handled here
     // prevents a stale page or watchdog from collecting it on its own.
     if (reply.state === 'pending' && now - reply.acceptedAt >= GOAL_REPLY_TTL_MS) reply.state = 'handled';
   }
-  if (goalReplies.size <= MAX_GOAL_REPLIES) return;
-  const oldestFirst = [...goalReplies.values()].sort((a, b) => a.acceptedAt - b.acceptedAt);
-  for (const reply of oldestFirst.slice(0, goalReplies.size - MAX_GOAL_REPLIES)) {
-    goalReplies.delete(reply.conversationId);
+  if (rows.size <= MAX_GOAL_REPLIES) return;
+  const oldestFirst = [...rows.values()].sort((a, b) => a.acceptedAt - b.acceptedAt);
+  for (const reply of oldestFirst.slice(0, rows.size - MAX_GOAL_REPLIES)) {
+    rows.delete(reply.conversationId);
   }
+}
+
+function boundGoalReplies(now: number): void {
+  boundGoalRepliesIn(goalReplies, now);
 }
 export const GOAL_REPLIES_STATE = 'goal-replies';
 
@@ -560,6 +564,36 @@ export function restoreGoalReplies(snapshot: GoalRepliesSnapshot | null): void {
 
 function persistGoalRepliesSoon(): void {
   writeDurableSoon(GOAL_REPLIES_STATE, snapshotGoalReplies());
+}
+
+/**
+ * One acceptance at a time. Acceptances of one chat must not interleave between their ledger
+ * read and their durable write, and every reply file write is serialized by the store anyway,
+ * so a single chain costs nothing another chat's fsync was not already paying.
+ */
+let goalReplyWrites: Promise<unknown> = Promise.resolve();
+function serialGoalReply<T>(work: () => Promise<T>): Promise<T> {
+  const result = goalReplyWrites.then(work, work);
+  goalReplyWrites = result.catch(() => undefined);
+  return result;
+}
+
+/** Any ledger change during a write makes the written revision stale; compare whole rows. */
+function goalRepliesFingerprint(): string {
+  return JSON.stringify([...goalReplies.entries()]);
+}
+
+/**
+ * The durable revision one acceptance would write, without touching the live ledger.
+ *
+ * It bounds a copy (TTL and cap included), so staging cannot retire a row that a refused
+ * write would then have to put back.
+ */
+function stagedGoalReplies(row: GoalReplyObligation): GoalRepliesSnapshot {
+  const rows = new Map([...goalReplies].map(([conversationId, reply]) => [conversationId, { ...reply }] as const));
+  rows.set(row.conversationId, { ...row });
+  boundGoalRepliesIn(rows, Date.now());
+  return { version: 1, savedAt: Date.now(), replies: [...rows.values()] };
 }
 
 /**
@@ -686,8 +720,8 @@ export async function syncGoalPickupRecoveryNow(conversationId: string, replyId:
   return true;
 }
 
-/** Freezes Goal eligibility at the durable recorder boundary. */
-export async function acceptGoalReplyNow(input: {
+/** One reply acceptance, as the recorder boundary freezes it. */
+interface GoalReplyAcceptInput {
   silenceSourceTurnId?: string;
   silencePro?: boolean;
   listenUntil?: number;
@@ -701,7 +735,10 @@ export async function acceptGoalReplyNow(input: {
   handledOnly?: true;
   current?: () => boolean;
   stagedToken?: string;
-}): Promise<void> {
+}
+
+/** Freezes Goal eligibility at the durable recorder boundary. */
+export async function acceptGoalReplyNow(input: GoalReplyAcceptInput): Promise<void> {
   if (!input.handledOnly && await astraFinishOnly(input.sessionId, input.conversationId, input.stagedToken)) return;
   if (input.silenceSourceTurnId &&
       !await turnHasMcpCall(input.sessionId, input.conversationId, input.silenceSourceTurnId)) return;
@@ -721,54 +758,7 @@ export async function acceptGoalReplyNow(input: {
   // The eligibility checks above are asynchronous: another acceptance of this chat may have landed
   // meanwhile, and an older one must not replace a newer reply (#2144). Read the ledger only now.
   if (superseded()) return;
-  const current = goalReplies.get(input.conversationId);
-  const provisionalUpgrade = Boolean(
-    current &&
-      current.eventSeq === 0 &&
-      current.turnId === input.turnId &&
-      current.replyId === `turn:${input.turnId}`.slice(0, 200)
-  );
-  const before = current ? { ...current } : null;
-  const bounded = snapshotGoalReplies().replies;
-  goalReplies.set(input.conversationId, {
-    conversationId: input.conversationId,
-    sessionId: input.sessionId,
-    replyId: input.replyId.slice(0, 200),
-    turnId: input.turnId.slice(0, 200),
-    ...(input.silenceSourceTurnId ? { silenceSourceTurnId: input.silenceSourceTurnId.slice(0, 200) } : {}),
-    ...(input.silencePro ? { silencePro: true } : {}),
-    ...(input.listenUntil ? { listenUntil: input.listenUntil } : {}),
-    ...(provisionalUpgrade && current?.pickupAttempts !== undefined ? { pickupAttempts: current.pickupAttempts } : {}),
-    ...(provisionalUpgrade && current?.pickupNextAt ? { pickupNextAt: current.pickupNextAt } : {}),
-    ...(provisionalUpgrade && current?.pickupStoppedAt ? { pickupStoppedAt: current.pickupStoppedAt } : {}),
-    eventSeq: input.eventSeq,
-    // `/goal/draft` may have had to persist the local turn before Fiber exposed ChatGPT's
-    // stable assistant id. The later id strengthens that same row; it must not re-evaluate
-    // policy or reopen a decision the page already acknowledged in the meantime.
-    acceptedAt: provisionalUpgrade ? current!.acceptedAt : Date.now(),
-    state: provisionalUpgrade ? current!.state : active ? 'pending' : 'handled'
-  });
-  const written = snapshotGoalReplies();
-  // Bounding the written revision may have retired rows; those, and only those, are this acceptance's to give back.
-  const keptRows = new Set(written.replies.map(row => row.conversationId));
-  const pruned = bounded.filter(row => row.conversationId !== input.conversationId && !keptRows.has(row.conversationId));
-  try {
-    await writeDurableNow(GOAL_REPLIES_STATE, written);
-  } catch (error) {
-    // The rejected write is one whole revision, so the rollback is too: the row this accept
-    // added and the expired rows it pruned go back together, leaving the ledger exactly as the
-    // decision found it.
-    // Only this chat's row goes back: clearing the whole ledger erased the replies other chats had
-    // accepted while this save was waiting (#2144). Rows this accept pruned are restored unless a
-    // newer row for that chat exists. A row somebody else removed meanwhile (a withdrawn silence reply) stays removed.
-    for (const reply of pruned) if (!goalReplies.has(reply.conversationId)) goalReplies.set(reply.conversationId, reply);
-    if (goalReplies.get(input.conversationId)?.replyId === input.replyId.slice(0, 200)) {
-      if (before) goalReplies.set(input.conversationId, before);
-      else goalReplies.delete(input.conversationId);
-    }
-    persistGoalRepliesSoon();
-    throw error;
-  }
+  await publishGoalReplyAcceptance(input, active);
   // A Goal step that owes its reply is reviewed if the person asked for that (#1832); never awaited.
   if (goalReplies.get(input.conversationId)?.replyId === input.replyId.slice(0, 200) && goalReplies.get(input.conversationId)?.state === 'pending') {
     void (async () => {
@@ -782,6 +772,72 @@ export async function acceptGoalReplyNow(input: {
       await startStepReview({ conversationId: input.conversationId, sessionId: input.sessionId, turnId });
     })().catch(() => undefined);
   }
+}
+
+/**
+ * Writes one acceptance before it becomes visible.
+ *
+ * The ledger drives pickups and drafts, so a row a restart would forget must never be readable.
+ * Acceptances are serialized, and any other ledger change during the write is detected by the
+ * fingerprint: the acceptance then restages onto the new projection, or stops when this chat's
+ * row moved past it or was deliberately removed.
+ */
+async function publishGoalReplyAcceptance(input: GoalReplyAcceptInput, active: boolean): Promise<void> {
+  const conversationId = input.conversationId;
+  const replyId = input.replyId.slice(0, 200);
+  await serialGoalReply(async () => {
+    const hadRow = goalReplies.has(conversationId);
+    let wrote = false;
+    for (let revision = 0; revision < 8; revision++) {
+      const current = goalReplies.get(conversationId);
+      const abandon = (): void => { if (wrote) persistGoalRepliesSoon(); };
+      if (current?.replyId === input.replyId || (current && current.eventSeq > input.eventSeq)) return abandon();
+      // A row somebody removed while this acceptance waited (a withdrawn silence reply) stays removed.
+      if (!current && hadRow) return abandon();
+      // A concurrent handler already consumed this exact reply; do not reopen it as pending.
+      if (current?.state === 'handled' && current.eventSeq >= input.eventSeq) return abandon();
+      if (input.current && !input.current()) return abandon();
+      const provisionalUpgrade = Boolean(
+        current &&
+          current.eventSeq === 0 &&
+          current.turnId === input.turnId &&
+          current.replyId === `turn:${input.turnId}`.slice(0, 200)
+      );
+      const row: GoalReplyObligation = {
+        conversationId,
+        sessionId: input.sessionId,
+        replyId,
+        turnId: input.turnId.slice(0, 200),
+        ...(input.silenceSourceTurnId ? { silenceSourceTurnId: input.silenceSourceTurnId.slice(0, 200) } : {}),
+        ...(input.silencePro ? { silencePro: true } : {}),
+        ...(input.listenUntil ? { listenUntil: input.listenUntil } : {}),
+        ...(provisionalUpgrade && current?.pickupAttempts !== undefined ? { pickupAttempts: current.pickupAttempts } : {}),
+        ...(provisionalUpgrade && current?.pickupNextAt ? { pickupNextAt: current.pickupNextAt } : {}),
+        ...(provisionalUpgrade && current?.pickupStoppedAt ? { pickupStoppedAt: current.pickupStoppedAt } : {}),
+        eventSeq: input.eventSeq,
+        // `/goal/draft` may have had to persist the local turn before Fiber exposed ChatGPT's
+        // stable assistant id. The later id strengthens that same row; it must not re-evaluate
+        // policy or reopen a decision the page already acknowledged in the meantime.
+        acceptedAt: provisionalUpgrade ? current!.acceptedAt : Date.now(),
+        state: provisionalUpgrade ? current!.state : active ? 'pending' : 'handled'
+      };
+      const fingerprint = goalRepliesFingerprint();
+      try {
+        await writeDurableNow(GOAL_REPLIES_STATE, stagedGoalReplies(row));
+      } catch (error) {
+        // The store keeps the failed generation queued for retry, but the live ledger is the
+        // authority: supersede it with what actually survived, exactly as a rollback would.
+        persistGoalRepliesSoon();
+        throw error;
+      }
+      wrote = true;
+      if (goalRepliesFingerprint() !== fingerprint) continue;
+      goalReplies.set(conversationId, row);
+      return;
+    }
+    persistGoalRepliesSoon();
+    throw new Error('Goal replies kept changing during the save; this reply was not accepted.');
+  });
 }
 
 function handleGoalReply(conversationId: string, turnId?: string): void {
@@ -1750,6 +1806,7 @@ export function resetGoalStateForTests(): void {
   goalObjectives.clear();
   goalSwitches.clear();
   goalSwitchWrites = Promise.resolve();
+  goalReplyWrites = Promise.resolve();
   legacyCommittedResumeCache.clear();
   modelCache = null;
 }

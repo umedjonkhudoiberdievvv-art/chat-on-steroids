@@ -59,8 +59,8 @@ describe('Goal reply acceptance', () => {
     const a = accept('conv-a', 1).catch(error => error as Error);
     await started;
     // B is accepted while A's save is paused just before its rename; B's save queues behind A's.
+    // Neither is published before its own write, so only the final state is observable here.
     const b = accept('conv-b', 1);
-    await vi.waitFor(() => expect(ledger().has('conv-b')).toBe(true), { timeout: 10_000 });
     refuse(new Error('disk busy'));
     expect(await a).toMatchObject({ message: 'disk busy' });
     await b;
@@ -82,17 +82,21 @@ describe('Goal reply acceptance', () => {
     vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
       if (String(to).includes('goal-replies')) {
         saves += 1;
-        // First save: the withdrawal's own, paused just before its rename. Second: the acceptance, refused.
+        // First save: the withdrawal's own, paused just before its rename. Later saves are
+        // judged by their content: only this acceptance's revision is refused.
         if (saves === 1) { started(); await new Promise<void>(resolve => { release = resolve; }); }
-        else if (saves === 2) throw new Error('disk busy');
+        else {
+          const revision = JSON.parse(await fs.readFile(from, 'utf8')) as { replies?: Array<{ conversationId: string }> };
+          if (revision.replies?.some(row => row.conversationId === 'conv-a')) throw new Error('disk busy');
+        }
       }
       return real(from, to);
     });
     const withdrawn = goal.withdrawSilenceGoalReplyNow('conv-s', 'silence:fabricated');
     await reached;
-    // Accepted while the withdrawal's save is in flight: the ledger it captured still holds the fabricated row.
+    // Accepted while the withdrawal's save is in flight: the ledger it captures still holds the fabricated row.
+    // The acceptance is not published before its own write, so only the final state is observable here.
     const a = accept('conv-a', 1).catch(error => error as Error);
-    await vi.waitFor(() => expect(ledger().has('conv-a')).toBe(true), { timeout: 10_000 });
     release();
     expect(await a).toMatchObject({ message: 'disk busy' });
     await withdrawn;
@@ -101,6 +105,29 @@ describe('Goal reply acceptance', () => {
     expect(ledger().has('conv-s')).toBe(false);
     const stored = await readDurable<{ replies: Array<{ conversationId: string }> }>(goal.GOAL_REPLIES_STATE);
     expect(stored?.replies.map(row => row.conversationId) ?? []).not.toContain('conv-s');
+  });
+
+  it('does not publish an accepted reply before its durable write lands', async () => {
+    let release!: () => void;
+    const paused = new Promise<void>(resolve => { release = resolve; });
+    let entered!: () => void;
+    const reached = new Promise<void>(resolve => { entered = resolve; });
+    const real = fs.rename.bind(fs);
+    let first = true;
+    vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (first && String(to).includes('goal-replies')) { first = false; entered(); await paused; }
+      return real(from, to);
+    });
+    const accepting = accept('conv-p', 1);
+    await reached;
+    // The obligation drives pickup and drafts, so it may only be visible once a restart would keep it.
+    expect(ledger().has('conv-p')).toBe(false);
+    release();
+    await accepting;
+    await flushDurable();
+    expect(ledger().get('conv-p')?.eventSeq).toBe(1);
+    const stored = await readDurable<{ replies: Array<{ conversationId: string }> }>(goal.GOAL_REPLIES_STATE);
+    expect(stored?.replies.map(row => row.conversationId)).toContain('conv-p');
   });
 
   it('does not let an older acceptance replace a newer one after its eligibility check', async () => {
