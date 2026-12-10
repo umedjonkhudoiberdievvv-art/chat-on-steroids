@@ -46,6 +46,7 @@ import {
   SUPERSEDED_GOAL_SYSTEM_PROMPTS
 } from '../shared/goal.js';
 import { DEFAULT_HANDOFF_LENGTH, DEFAULT_HANDOFF_PROMPT, HANDOFF_LENGTHS, MAX_HANDOFF_PROMPT_CHARS } from '../shared/handoff.js';
+import { publishFileDurably } from './durable.js';
 import { logError, logWarn } from './logger.js';
 import { APP_VERSION } from './version.js';
 import { RESERVED_ROOT_NAMES } from './sandbox.js';
@@ -835,12 +836,53 @@ function withoutUnreadablePreferences(value: unknown): { config: Config; dropped
   return null;
 }
 
+/**
+ * The last settings this app saved, kept beside the file so a torn write is recoverable.
+ * Anything unreadable or invalid is treated as absent: a damaged copy must not widen permissions.
+ */
+async function loadConfigBackup(): Promise<Config | null> {
+  try {
+    const raw = await fs.readFile(`${configPath}.bak`, 'utf8');
+    const parsed = configSchema.safeParse(JSON.parse(raw.replace(/^\uFEFF/, '')));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Migrations and de-duplication every successfully read settings file goes through. */
+function adoptLoaded(data: Config): Config {
+  const next = adoptStopFallback(adoptCurrentGoalPrompt(adoptWiderWindow(adoptAutoCompaction(recalibrateTokens(data)))));
+  // Duplicate root names would make a virtual path ambiguous.
+  const seen = new Set<string>();
+  next.roots = next.roots.filter((r) => {
+    const key = r.name.toLowerCase();
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  return next;
+}
+
 export async function loadConfig(): Promise<Config> {
   let raw: string | null = null;
   try {
     raw = await fs.readFile(configPath, 'utf8');
     // Windows PowerShell 5.1 and older Notepad start UTF-8 files with a byte-order mark; it is not JSON.
-    const value: unknown = JSON.parse(raw.replace(/^\uFEFF/, ''));
+    let value: unknown;
+    try {
+      value = JSON.parse(raw.replace(/^\uFEFF/, ''));
+    } catch (parseError) {
+      // An empty file is the shape a rename that outlived its bytes leaves, not a user's edit:
+      // recover the copy saved beside it instead of resetting roots, capabilities and tunnel.
+      if (raw.trim() !== '') throw parseError;
+      const backup = await loadConfigBackup();
+      if (!backup) throw parseError;
+      logWarn('The settings file was empty; the last saved settings were restored');
+      recovered = true;
+      current = adoptLoaded(backup);
+      return current;
+    }
     let parsed = configSchema.safeParse(value);
     const salvaged = parsed.success ? null : withoutUnreadablePreferences(value);
     if (salvaged) {
@@ -854,18 +896,17 @@ export async function loadConfig(): Promise<Config> {
       current = conservativeRecoveryConfig();
       recovered = true;
     } else {
-      current = adoptStopFallback(adoptCurrentGoalPrompt(adoptWiderWindow(adoptAutoCompaction(recalibrateTokens(parsed.data)))));
-      // Duplicate root names would make a virtual path ambiguous.
-      const seen = new Set<string>();
-      current.roots = current.roots.filter((r) => {
-        const key = r.name.toLowerCase();
-        if (seen.has(key)) return false;
-        seen.add(key);
-        return true;
-      });
+      current = adoptLoaded(parsed.data);
     }
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      const backup = raw === null ? await loadConfigBackup() : null;
+      if (backup) {
+        logWarn(`Could not read settings; the last saved settings were restored: ${(err as Error).message}`);
+        recovered = true;
+        current = adoptLoaded(backup);
+        return current;
+      }
       logError(`Could not read settings: ${(err as Error).message}`);
       if (raw !== null) await keepUnreadable(raw);
       current = conservativeRecoveryConfig();
@@ -977,10 +1018,27 @@ export function effectiveCapabilities(
 }
 
 async function persistConfig(parsed: Config): Promise<Config> {
-  const tmp = `${configPath}.tmp`;
   await fs.mkdir(path.dirname(configPath), { recursive: true });
-  await fs.writeFile(tmp, JSON.stringify(parsed, null, 2), { encoding: 'utf8', mode: 0o600 });
-  await fs.rename(tmp, configPath);
+  // Keep the last validated settings beside the file. A torn primary write must not turn an
+  // empty config.json into a permanent reset of roots, capabilities and the tunnel. A settings
+  // file recovered to the conservative defaults never replaces the good copy.
+  if (!recovered) {
+    const backupTmp = `${configPath}.bak.tmp`;
+    try {
+      await publishFileDurably(backupTmp, `${configPath}.bak`, JSON.stringify(current, null, 2), { mode: 0o600 });
+    } catch (error) {
+      logWarn(`Could not keep the previous settings: ${(error as Error).message}`);
+      await fs.rm(backupTmp, { force: true }).catch(() => undefined);
+    }
+  }
+  const tmp = `${configPath}.tmp`;
+  try {
+    // Flush before the rename: otherwise an unclean shutdown can leave the new name with
+    // none of its bytes.
+    await publishFileDurably(tmp, configPath, JSON.stringify(parsed, null, 2), { mode: 0o600 });
+  } finally {
+    await fs.rm(tmp, { force: true }).catch(() => undefined);
+  }
   // Only publish the new in-memory state after the durable write succeeded. A disk
   // error must not leave the UI believing settings were saved when they were not.
   current = parsed;
