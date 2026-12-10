@@ -3,7 +3,7 @@ import { EventEmitter } from 'node:events';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 
-type Handler = (event: { sender: EventEmitter }, payload?: unknown) => Promise<unknown>;
+type Handler = (event: { sender: EventEmitter; senderFrame?: unknown }, payload?: unknown) => Promise<unknown>;
 const mock = vi.hoisted(() => ({
   handlers: new Map<string, Handler>(),
   appOnce: vi.fn(),
@@ -27,7 +27,8 @@ const scriptOf = (call: unknown[]) => {
 };
 
 function startTestSession() {
-  const sender = Object.assign(new EventEmitter(), { isDestroyed: () => false, send: vi.fn() });
+  const frame = { name: 'main' };
+  const sender = Object.assign(new EventEmitter(), { isDestroyed: () => false, send: vi.fn(), mainFrame: frame });
   const window = { isDestroyed: () => false, webContents: sender };
   const stdout = Object.assign(new EventEmitter(), { setEncoding: vi.fn() });
   const stderr = { resume: vi.fn() };
@@ -36,7 +37,7 @@ function startTestSession() {
   registerDictationIpc(() => window as never);
   const quit = mock.appOnce.mock.calls.find(([name]) => name === 'before-quit')?.[1];
   expect(quit).toBeTypeOf('function');
-  return { sender, child, quit: quit as () => void };
+  return { sender, frame, child, quit: quit as () => void };
 }
 
 beforeEach(() => {
@@ -51,9 +52,17 @@ afterEach(() => {
 });
 
 describe('Windows dictation child lifetime', () => {
+  it('refuses a request from a subframe of the app window', async () => {
+    const { sender, frame } = startTestSession();
+    const subframe = { parent: frame };
+    expect(await mock.handlers.get('dictation:start')!({ sender, senderFrame: subframe })).toMatchObject({ ok: false });
+    expect(await mock.handlers.get('dictation:stop')!({ sender, senderFrame: subframe })).toMatchObject({ ok: false });
+    expect(mock.spawn).not.toHaveBeenCalled();
+  });
+
   it('kills an active recognizer synchronously on before-quit', async () => {
-    const { sender, child, quit } = startTestSession();
-    expect(await mock.handlers.get('dictation:start')!({ sender })).toMatchObject({ ok: true });
+    const { sender, frame, child, quit } = startTestSession();
+    expect(await mock.handlers.get('dictation:start')!({ sender, senderFrame: frame })).toMatchObject({ ok: true });
     expect(child.kill).not.toHaveBeenCalled();
 
     quit();
@@ -63,9 +72,9 @@ describe('Windows dictation child lifetime', () => {
 
   it('cancels a user Stop grace timer and kills immediately if quit follows it', async () => {
     vi.useFakeTimers();
-    const { sender, child, quit } = startTestSession();
-    await mock.handlers.get('dictation:start')!({ sender });
-    expect(await mock.handlers.get('dictation:stop')!({ sender })).toMatchObject({ ok: true });
+    const { sender, frame, child, quit } = startTestSession();
+    await mock.handlers.get('dictation:start')!({ sender, senderFrame: frame });
+    expect(await mock.handlers.get('dictation:stop')!({ sender, senderFrame: frame })).toMatchObject({ ok: true });
     expect(child.kill).not.toHaveBeenCalled();
     quit();
     expect(child.kill).toHaveBeenCalledOnce();
@@ -74,8 +83,8 @@ describe('Windows dictation child lifetime', () => {
   });
 
   it('passes the actual app PID to PowerShell and monitors it during recognition', async () => {
-    const { sender } = startTestSession();
-    await mock.handlers.get('dictation:start')!({ sender });
+    const { sender, frame } = startTestSession();
+    await mock.handlers.get('dictation:start')!({ sender, senderFrame: frame });
     const [command, args] = mock.spawn.mock.calls[0] as [string, string[]];
     expect(command).toBe('powershell.exe');
     const encoded = args[args.indexOf('-EncodedCommand') + 1];
@@ -88,12 +97,12 @@ describe('Windows dictation child lifetime', () => {
 
   it('asks the recognizer to finish its last phrase before it is stopped', async () => {
     vi.useFakeTimers();
-    const { sender, child } = startTestSession();
-    await mock.handlers.get('dictation:start')!({ sender });
+    const { sender, frame, child } = startTestSession();
+    await mock.handlers.get('dictation:start')!({ sender, senderFrame: frame });
     const stopFile = scriptOf(mock.spawn.mock.calls[0]!).match(/\$cosStopFile = '([^']+)'/)?.[1];
     expect(stopFile).toBeTypeOf('string');
     expect(fs.existsSync(stopFile!)).toBe(false);
-    await mock.handlers.get('dictation:stop')!({ sender });
+    await mock.handlers.get('dictation:stop')!({ sender, senderFrame: frame });
     // The recognizer polls for this file, then stops listening and reports its last words.
     expect(fs.existsSync(stopFile!)).toBe(true);
     await vi.advanceTimersByTimeAsync(3_900);
@@ -105,8 +114,8 @@ describe('Windows dictation child lifetime', () => {
   });
 
   it("dictates with Windows' online speech engine and falls back to System.Speech only when it cannot run", async () => {
-    const { sender } = startTestSession();
-    await mock.handlers.get('dictation:start')!({ sender });
+    const { sender, frame } = startTestSession();
+    await mock.handlers.get('dictation:start')!({ sender, senderFrame: frame });
     const script = scriptOf(mock.spawn.mock.calls[0]!);
     // Windows PowerShell cannot subscribe to WinRT events, so the engine runs in C# compiled at start
     // against the system's own metadata (no SDK), with the recognizer's default dictation topic.

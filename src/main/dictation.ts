@@ -234,7 +234,8 @@ export function registerDictationIpc(getWindow: () => BrowserWindow | null): voi
   });
   ipcMain.handle('dictation:start', async event => {
     const window = getWindow();
-    if (!window || window.isDestroyed() || event.sender !== window.webContents)
+    if (!window || window.isDestroyed() || event.sender !== window.webContents ||
+        event.senderFrame !== window.webContents.mainFrame)
       return { ok: false as const, error: 'Dictation can only start from the CoS window' };
     if (process.platform !== 'win32')
       return { ok: false as const, error: 'Microphone dictation currently requires Windows' };
@@ -292,7 +293,8 @@ export function registerDictationIpc(getWindow: () => BrowserWindow | null): voi
   });
   ipcMain.handle('dictation:stop', async event => {
     const window = getWindow();
-    if (!window || window.isDestroyed() || event.sender !== window.webContents)
+    if (!window || window.isDestroyed() || event.sender !== window.webContents ||
+        event.senderFrame !== window.webContents.mainFrame)
       return { ok: false as const, error: 'Dictation is not owned by this window' };
     if (active) stop(active);
     return { ok: true as const, data: undefined };
