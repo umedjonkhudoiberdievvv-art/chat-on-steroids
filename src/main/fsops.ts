@@ -7,6 +7,8 @@
  */
 
 import { createHash, randomUUID } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
+import type { FileHandle } from 'node:fs/promises';
 import { rawCreateReadStream as createReadStream, rawPromises as fs } from './rawfs.js';
 import path from 'node:path';
 import { lineDelta, type LineDelta } from './diffstat.js';
@@ -34,21 +36,30 @@ export interface TextFormat {
   bom: boolean;
 }
 
+function formatOfHead(head: Buffer, bytesRead: number): TextFormat {
+  if (bytesRead >= 2 && head[0] === 0xff && head[1] === 0xfe) {
+    return { encoding: 'utf-16le', bom: true };
+  }
+  if (bytesRead >= 2 && head[0] === 0xfe && head[1] === 0xff) {
+    return { encoding: 'utf-16be', bom: true };
+  }
+  return {
+    encoding: 'utf-8',
+    bom: bytesRead >= 3 && head[0] === 0xef && head[1] === 0xbb && head[2] === 0xbf
+  };
+}
+
+async function readHead(handle: FileHandle, bytes: number): Promise<{ head: Buffer; bytesRead: number }> {
+  const head = Buffer.alloc(bytes);
+  const { bytesRead } = await handle.read(head, 0, bytes, 0);
+  return { head, bytesRead };
+}
+
 async function textFormat(realPath: string): Promise<TextFormat> {
   const handle = await fs.open(realPath, 'r');
   try {
-    const head = Buffer.alloc(3);
-    const { bytesRead } = await handle.read(head, 0, 3, 0);
-    if (bytesRead >= 2 && head[0] === 0xff && head[1] === 0xfe) {
-      return { encoding: 'utf-16le', bom: true };
-    }
-    if (bytesRead >= 2 && head[0] === 0xfe && head[1] === 0xff) {
-      return { encoding: 'utf-16be', bom: true };
-    }
-    return {
-      encoding: 'utf-8',
-      bom: bytesRead >= 3 && head[0] === 0xef && head[1] === 0xbb && head[2] === 0xbf
-    };
+    const { head, bytesRead } = await readHead(handle, 3);
+    return formatOfHead(head, bytesRead);
   } finally {
     await handle.close();
   }
@@ -116,6 +127,34 @@ function stripBom(text: string): string {
 const MAX_DIFF_READ_BYTES = 8 * 1024 * 1024;
 
 /**
+ * Opens a file for writing without letting a link that appeared after the sandbox
+ * resolved the path redirect the write.
+ *
+ * The sandbox checks a path, and the write happens later: in between, the path can be
+ * replaced by a symlink. The handle is therefore opened first and then compared with
+ * lstat(path) - the same device and inode prove it is the very file the path names now.
+ * O_NOFOLLOW refuses the link at open time on POSIX; Windows has no such flag, so the
+ * identity check is what carries there. O_APPEND keeps the open from truncating anything
+ * before the check.
+ */
+async function openPinned(realPath: string, flags: number): Promise<FileHandle> {
+  const handle = await fs.open(realPath, flags | (fsConstants.O_NOFOLLOW ?? 0), 0o666);
+  try {
+    const [byHandle, byPath] = await Promise.all([
+      handle.stat({ bigint: true }),
+      fs.lstat(realPath, { bigint: true })
+    ]);
+    if (!byPath.isFile() || byHandle.dev !== byPath.dev || byHandle.ino !== byPath.ino) {
+      throw new FsOpError('The file changed while it was being written; refusing to follow the new path');
+    }
+    return handle;
+  } catch (err) {
+    await handle.close();
+    throw err;
+  }
+}
+
+/**
  * Rewrites a text file and reports how many lines that changed.
  *
  * The original is read back first purely to make the count real. That costs one read
@@ -126,23 +165,32 @@ export async function replaceTextFile(
   realPath: string,
   content: string
 ): Promise<{ bytes: number; delta: LineDelta }> {
-  const format = await textFormat(realPath);
-  let original: string | null = null;
+  const handle = await openPinned(realPath, fsConstants.O_RDWR);
   try {
-    const stat = await fs.stat(realPath);
-    if (stat.size <= MAX_DIFF_READ_BYTES) original = decodeText(await fs.readFile(realPath), format);
-  } catch {
-    // Unreadable or missing: the file is still written, only the count is coarser.
+    const stat = await handle.stat();
+    let format: TextFormat = { encoding: 'utf-8', bom: false };
+    let original: string | null = null;
+    if (stat.size <= MAX_DIFF_READ_BYTES) {
+      const bytes = await handle.readFile();
+      format = formatOfHead(bytes.subarray(0, 3), Math.min(bytes.length, 3));
+      original = decodeText(bytes, format);
+    } else {
+      const { head, bytesRead } = await readHead(handle, 3);
+      format = formatOfHead(head, bytesRead);
+    }
+    const encoded = encodeText(content, format, true);
+    await handle.truncate(0);
+    await handle.write(encoded, 0, encoded.length, 0);
+    return {
+      bytes: encoded.length,
+      delta:
+        original === null
+          ? { added: countTextLines(content), removed: 0, approximate: true }
+          : lineDelta(original, content)
+    };
+  } finally {
+    await handle.close();
   }
-  const encoded = encodeText(content, format, true);
-  await fs.writeFile(realPath, encoded);
-  return {
-    bytes: encoded.length,
-    delta:
-      original === null
-        ? { added: countTextLines(content), removed: 0, approximate: true }
-        : lineDelta(original, content)
-  };
 }
 
 function countTextLines(text: string): number {
@@ -152,17 +200,21 @@ function countTextLines(text: string): number {
 }
 
 export async function appendTextFile(realPath: string, content: string): Promise<{ bytes: number; added: number }> {
-  let format: TextFormat = { encoding: 'utf-8', bom: false };
+  const handle = await openPinned(realPath, fsConstants.O_RDWR | fsConstants.O_APPEND | fsConstants.O_CREAT);
   try {
-    const stat = await fs.stat(realPath);
+    const stat = await handle.stat();
     if (!stat.isFile()) throw new FsOpError('Not a file');
-    format = await textFormat(realPath);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+    let format: TextFormat = { encoding: 'utf-8', bom: false };
+    if (stat.size > 0) {
+      const { head, bytesRead } = await readHead(handle, 3);
+      format = formatOfHead(head, bytesRead);
+    }
+    const encoded = encodeText(content, format, false);
+    await handle.write(encoded, 0, encoded.length, null);
+    return { bytes: encoded.length, added: countTextLines(content) };
+  } finally {
+    await handle.close();
   }
-  const encoded = encodeText(content, format, false);
-  await fs.appendFile(realPath, encoded);
-  return { bytes: encoded.length, added: countTextLines(content) };
 }
 
 export type SupportedImageMime = 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp';

@@ -42,22 +42,22 @@ describe.runIf(process.platform === 'win32')('Windows WSL approved folders', () 
       return entry.real.replace(/^\\\\[^\\]+\\[^\\]+/, target.match(/^\\\\[^\\]+\\[^\\]+/)![0]);
     });
     const stat = rawfs.rawPromises.stat;
-    vi.spyOn(rawfs.rawPromises, 'stat').mockImplementation((async target => {
-      if (typeof target !== 'string' || !target.startsWith('\\\\')) return stat(target);
+    vi.spyOn(rawfs.rawPromises, 'stat').mockImplementation((async (target, options) => {
+      if (typeof target !== 'string' || !target.startsWith('\\\\')) return stat(target, options);
       const entry = entries.get(key(path.resolve(target)));
       if (!entry) throw missing();
-      if (entry.backing) return stat(entry.backing);
+      if (entry.backing) return stat(entry.backing, options);
       return { isDirectory: () => entry.directory } as Stats;
     }) as typeof stat);
     const lstat = rawfs.rawPromises.lstat;
-    vi.spyOn(rawfs.rawPromises, 'lstat').mockImplementation((async target => {
-      if (typeof target !== 'string' || !target.startsWith('\\\\')) return lstat(target);
+    vi.spyOn(rawfs.rawPromises, 'lstat').mockImplementation((async (target, options) => {
+      if (typeof target !== 'string' || !target.startsWith('\\\\')) return lstat(target, options);
       // WSL's unsupported Linux directory links can fail native realpath with ENOENT,
       // but lstat with EISDIR. They are not absent directories available for creation.
       if (target === `${folder}\\unresolved-link`) throw Object.assign(new Error(`EISDIR: lstat '${target}'`), { code: 'EISDIR' });
       const entry = entries.get(key(path.resolve(target)));
       if (!entry) throw missing();
-      if (entry.backing) return lstat(entry.backing);
+      if (entry.backing) return lstat(entry.backing, options);
       return { isDirectory: () => entry.directory, isFile: () => !entry.directory, isSymbolicLink: () => false } as Stats;
     }) as typeof lstat);
     initConfigPath(data); initDurableStore(data);

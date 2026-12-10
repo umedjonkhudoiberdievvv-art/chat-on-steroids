@@ -274,6 +274,20 @@ describe('editTextFile', () => {
     expect((await readTextFile(file)).text).toBe('two\nthree');
   });
 
+  it.runIf(process.platform !== 'win32')('refuses to write through a symlink and leaves its target untouched', async () => {
+    // The sandbox resolves a path before the write runs. If that path is swapped for a
+    // link in between, following it would write outside the directory that was approved.
+    // Windows only grants symlink creation to elevated or developer-mode processes.
+    const target = at('write-through-target.txt');
+    const link = at('write-through-link.txt');
+    await fs.writeFile(target, 'keep\n');
+    await fs.symlink(target, link);
+
+    await expect(replaceTextFile(link, 'clobbered\n')).rejects.toThrow(FsOpError);
+    await expect(appendTextFile(link, 'more\n')).rejects.toThrow(FsOpError);
+    expect(await fs.readFile(target, 'utf8')).toBe('keep\n');
+  });
+
   it('refuses to edit a binary file', async () => {
     await expect(
       editTextFile(at('binary.bin'), [{ oldText: 'PK', newText: 'ZZ' }])
