@@ -3263,7 +3263,7 @@ function retryWaitingTabReleases(conversationId?: string): void {
     void (async () => {
       if (conversationId && (await getSession(sessionId))?.conversationId !== conversationId) return;
       await releaseTabsOfEndedRun(sessionId, waiting.why, waiting.reached);
-    })();
+    })().catch(error => logWarn(`bridge: retrying the tab release of ${sessionId} failed: ${error instanceof Error ? error.message : String(error)}`));
   }
 }
 export async function setSessionAutomation(sessionId: string, automation: SessionControlsView['automation'], afterTurn?: boolean,
@@ -5926,7 +5926,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         void (async () => {
           const owner = await findSessionByConversation(settingsConversation as string, { requireUnique: true });
           if (owner && owns()) await releaseTabsOfEndedRun(owner.id, 'Goal or Loop was turned off by the ChatGPT page');
-        })();
+        })().catch(error => logWarn(`bridge: releasing tabs after Goal or Loop was turned off failed: ${error instanceof Error ? error.message : String(error)}`));
       }
       if (before !== (chatSwitch.enabled ? chatSwitch.mode : null) || chatSwitch.mode === which) {
         const chatId = settingsConversation as string;
