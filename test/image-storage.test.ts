@@ -521,20 +521,30 @@ it('orders a successful write between queued full-session refusals', async () =>
   resetSessionStoreForTests(); initSessionStore(directory);
   const file = path.join(directory, 'sessions', session.id, 'assets', filler.id);
   const realStat = fs.stat.bind(fs);
+  const realLstat = fs.lstat.bind(fs);
   let releaseFirst!: () => void;
   let firstEntered!: () => void;
   const held = new Promise<void>(resolve => { releaseFirst = resolve; });
   const entered = new Promise<void>(resolve => { firstEntered = resolve; });
   let blocked = false;
-  const stat = vi.spyOn(fs, 'stat').mockImplementation(async (candidate, ...rest) => {
+  // The store checks the target with lstat and the quota with stat; hold whichever I/O reaches
+  // a session asset first, so the next writes queue behind it.
+  const blockAssetIo = async (candidate: unknown): Promise<void> => {
     if (!blocked && String(candidate).includes(path.join('sessions', session.id, 'assets')) && String(candidate) !== file) {
       blocked = true;
       firstEntered();
       await held;
     }
+  };
+  const stat = vi.spyOn(fs, 'stat').mockImplementation(async (candidate, ...rest) => {
+    await blockAssetIo(candidate);
     const found = await (realStat as (...args: unknown[]) => Promise<Awaited<ReturnType<typeof fs.stat>>>)(candidate, ...rest);
     if (String(candidate) === file) Object.defineProperty(found, 'size', { value: MAX_SESSION_ASSET_BYTES - 20 });
     return found;
+  });
+  const lstat = vi.spyOn(fs, 'lstat').mockImplementation(async (candidate, ...rest) => {
+    await blockAssetIo(candidate);
+    return (realLstat as (...args: unknown[]) => Promise<Awaited<ReturnType<typeof fs.lstat>>>)(candidate, ...rest);
   });
   const warned = vi.spyOn(logger, 'logWarn').mockImplementation(() => undefined);
   const first = writeOverflowText(session.id, 'first queued refusal exceeds capacity');
@@ -548,4 +558,5 @@ it('orders a successful write between queued full-session refusals', async () =>
   expect(again).toBeNull();
   expect(warned.mock.calls.filter(([line]) => String(line).includes('overflow text not stored: Session asset quota exceeded'))).toHaveLength(2);
   stat.mockRestore();
+  lstat.mockRestore();
 });

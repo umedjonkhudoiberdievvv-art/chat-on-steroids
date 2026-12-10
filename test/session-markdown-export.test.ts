@@ -200,7 +200,7 @@ it('releases the recovery slot after a failed read so a concurrent export can fi
   await expect(next).resolves.toBe('Kept answer');
 });
 
-it('refuses a crash-shortened drawing even after a recorder retry reuses the asset', async () => {
+it('refuses a crash-shortened drawing until the recorder retry repairs its asset', async () => {
   const realStore = await vi.importActual<typeof import('../src/main/session/store.js')>('../src/main/session/store.js');
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'cos-short-drawing-'));
   realStore.initSessionStore(directory);
@@ -211,16 +211,19 @@ it('refuses a crash-shortened drawing even after a recorder retry reuses the ass
       '<tr><td>米🧪</td><td>1 kg</td></tr></table></div>';
     const whole = prefix + '<p>' + 'x'.repeat(120_000) + '</p>';
     const assetId = (await realStore.writeOverflowText(session.id, whole))!;
+    // A crash or a full disk left only a prefix at the content-addressed name.
     await fs.writeFile(path.join(realStore.sessionsRoot(), session.id, 'assets', assetId), prefix);
-    expect(await realStore.writeOverflowText(session.id, whole)).toBe(assetId);
     store.readAsset.mockImplementation(realStore.readAsset);
     const stored = { text: markdown, truncated: false, chars: markdown.length };
     const drawing = { text: prefix, truncated: true, chars: whole.length, assetId };
+    // The drawing claims more characters than the asset holds: keep the table partial.
     await expect(fullText(session.id, stored, drawing)).resolves.toBe(markdown);
     expect(logger.logWarn).toHaveBeenCalledExactlyOnceWith(
       'Markdown export: drawing overflow length mismatch; table completion kept partial');
-    await fs.writeFile(path.join(realStore.sessionsRoot(), session.id, 'assets', assetId), whole);
+    // The recorder retry rewrites the incomplete object instead of trusting its name.
+    expect(await realStore.writeOverflowText(session.id, whole)).toBe(assetId);
     await expect(fullText(session.id, stored, drawing)).resolves.toBe(`${markdown}\n| 米🧪 | 1 kg |`);
+    expect(logger.logWarn).toHaveBeenCalledTimes(1);
   } finally {
     await realStore.flushSessions();
     realStore.resetSessionStoreForTests();
