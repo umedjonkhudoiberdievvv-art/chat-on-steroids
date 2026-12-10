@@ -8,7 +8,7 @@ import { listInputs } from './input.js';
 import { activeSessionId } from './recorder.js';
 import { blockedChatIds } from './blocked-chats.js';
 import { trustedChatIds } from './trusted-chats.js';
-import { findSessionByConversation, getSession, getSessionOrNullIfMissing, listSessionPage, readEvents, readRecentEvents } from './store.js';
+import { findSessionByConversation, getSession, getSessionOrNullIfMissing, listSessionPage, readEvents, readRecentEventsWithSummary } from './store.js';
 import type { SessionListCursor } from './store.js';
 import type { SessionEventKind, SessionSummary } from '../../shared/session.js';
 
@@ -86,23 +86,19 @@ export async function readSessionEvents(
   id: string,
   options: { from?: number; before?: number; after?: number; limit?: number; kinds?: readonly SessionEventKind[] }
 ) {
-  // A missing directory is a confirmed deletion. An existing directory whose metadata cannot
-  // be read is an IPC failure, not permission to tell the renderer that the chat disappeared.
-  const summary = await getSessionOrNullIfMissing(id);
-  if (!summary) return null;
-  // The renderer draws a timeline, not the whole log: the tail is what matters and
-  // the rest stays one click away rather than being pushed over IPC every refresh.
-  // The renderer never paints more than 160 rows. Sending nearly twice that on every first
-  // load was pure cloning/IPC work; later refreshes use the sequence cursor below.
   const cap = options.limit ?? 160;
   if (options.from === undefined) {
     // Navigation uses immutable origins. `from` alone is a publication cursor
     // for live revisions and must never decide which history page owns a row.
     // A long turn's final answer is paged beside the turn's end, where it is drawn (`residenceOf`).
-    const events = await readRecentEvents(id, cap, { before: options.before, after: options.after, kinds: options.kinds, byResidence: true });
-    const nextFrom = events.reduce((cursor, event) => Math.max(cursor, event.seq + 1), 0);
-    return { summary, events, total: summary.events, nextFrom };
+    // One combined read: the summary and the journal page share the canonical message snapshot.
+    const page = await readRecentEventsWithSummary(id, cap, { before: options.before, after: options.after, kinds: options.kinds, byResidence: true });
+    if (!page) return null;
+    const nextFrom = page.events.reduce((cursor, event) => Math.max(cursor, event.seq + 1), 0);
+    return { summary: page.summary, events: page.events, total: page.summary.events, nextFrom };
   }
+  const summary = await getSessionOrNullIfMissing(id);
+  if (!summary) return null;
   const events = await readEvents(id, { from: options.from, limit: cap, kinds: options.kinds });
   const nextFrom = events.reduce((cursor, event) => Math.max(cursor, event.seq + 1), options.from);
   return { summary, events, total: summary.events, nextFrom };

@@ -2255,6 +2255,32 @@ export async function readRecentEvents(
   return readRecentEventsFromDisk(sessionId, limit, options);
 }
 
+/**
+ * One history page together with its summary, reading the canonical message shards once.
+ *
+ * `readSessionEvents` used to call `getSession()` and then `readRecentEvents()`, and for a
+ * closed session each of them re-read every canonical message shard from disk (measured:
+ * about a third of a 3,000-message page read). This reads the same durable snapshot
+ * `getSession()` would use and hands its messages to the journal reader.
+ */
+export async function readRecentEventsWithSummary(
+  sessionId: string,
+  limit: number,
+  options: Pick<ReadOptions, 'kinds' | 'agent'> & { before?: number; after?: number; byResidence?: boolean } = {}
+): Promise<{ summary: SessionSummary; events: SessionEvent[] } | null> {
+  assertSessionId(sessionId);
+  await settleSessionWrites(sessionId);
+  const live = open.get(sessionId);
+  const snapshot = live ? null : await readDurableSnapshot(sessionId);
+  const summary = live?.summary ?? snapshot?.summary ?? null;
+  if (!summary) {
+    if (await sessionDirectoryMissing(sessionId)) return null;
+    throw new Error('The session exists but its metadata could not be read.');
+  }
+  const events = await readRecentEventsFromDisk(sessionId, limit, { ...options, ...(snapshot ? { messages: snapshot.messages, summary: snapshot.summary } : {}) });
+  return { summary: { ...summary }, events };
+}
+
 type UserMessageEvent = Extract<SessionEvent, { kind: 'user_message' }>;
 /**
  * The latest authored question of a chat, per revision. Finding it scans the journal without a read budget,
@@ -2682,7 +2708,11 @@ async function readRecentEventsFromDisk(
   sessionId: string,
   limit: number,
   options: Pick<ReadOptions, 'kinds' | 'agent'> & {
-    maxBytes?: number; before?: number; after?: number; acceptEvent?: (event: SessionEvent) => boolean; orderByOrigin?: boolean; byResidence?: boolean
+    maxBytes?: number; before?: number; after?: number; acceptEvent?: (event: SessionEvent) => boolean; orderByOrigin?: boolean; byResidence?: boolean;
+    /** Canonical messages a caller already read for this request, so they are not read twice. */
+    messages?: Map<string, CanonicalEvent>;
+    /** The matching summary, for the same reason: the timeline projection needs it. */
+    summary?: SessionSummary
   } = {}
 ): Promise<SessionEvent[]> {
   const cap = Math.max(1, Math.min(MAX_EVENT_TAIL, Math.floor(limit)));
@@ -2690,7 +2720,7 @@ async function readRecentEventsFromDisk(
   const needsMessages =
     !options.kinds || options.kinds.includes('user_message') || options.kinds.includes('assistant_message') ||
     options.kinds.includes('native_image') || options.kinds.includes('tool_call');
-  const messages = needsMessages ? active?.messages ?? (await readCanonicalMessages(sessionId)) : new Map<string, CanonicalEvent>();
+  const messages = needsMessages ? options.messages ?? active?.messages ?? (await readCanonicalMessages(sessionId)) : new Map<string, CanonicalEvent>();
   const canonicalKeys = new Set(messages.keys());
   // Pre-canonical sessions could append every streaming revision of one stable website
   // message to events.jsonl. This reader builds a *presentation* tail, so those revisions are
@@ -2806,7 +2836,7 @@ async function readRecentEventsFromDisk(
   candidates.sort((left, right) => sequence(left) - sequence(right));
   const selected = forward ? candidates.slice(0, cap) : candidates.slice(Math.max(0, candidates.length - cap));
   reportUnreadableRecentEvents(sessionId, damaged, cursor === 0 && scanning());
-  const timeline = active?.summary ?? (await readDurableSnapshot(sessionId))?.summary;
+  const timeline = options.summary ?? active?.summary ?? (await readDurableSnapshot(sessionId))?.summary;
   return chronological(projectTimeline(selected, timeline?.timelineTurns, timeline?.requestTurns, messages.values()));
 }
 

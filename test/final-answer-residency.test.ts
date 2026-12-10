@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -62,6 +62,29 @@ it('shows the final answer on exactly one page when reading back through history
     before = Math.min(...page.events.map(residenceOf));
   }
   expect(seen).toHaveLength(1);
+});
+
+it('reads each canonical message shard once for one history page', async () => {
+  const session = await longTurn();
+  const shards = (await fs.readdir(path.join(directory, 'sessions', session.id, 'messages'))).filter(name => name.endsWith('.json')).length;
+  expect(shards).toBeGreaterThan(0);
+  // A restarted app reads a closed session: no open entry can serve its messages from memory.
+  resetSessionStoreForTests();
+  const readFile = vi.spyOn(fs, 'readFile');
+  const isShard = (file: unknown) => {
+    const name = path.basename(String(file));
+    return path.basename(path.dirname(String(file))) === 'messages' && name.endsWith('.json') && name.length === 69;
+  };
+  let shardReads = 0;
+  try {
+    await readSessionEvents(session.id, {});
+  } finally {
+    // Read the calls before restoring: mockRestore clears the recorded calls.
+    shardReads = readFile.mock.calls.filter(([file]) => isShard(file)).length;
+    readFile.mockRestore();
+  }
+  // The summary and the journal page of one request share one canonical snapshot.
+  expect(shardReads).toBe(shards);
 });
 
 it('does not report unreadable session metadata as a confirmed missing session', async () => {
