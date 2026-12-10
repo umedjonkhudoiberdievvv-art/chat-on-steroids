@@ -548,17 +548,17 @@ it('refreshes the newly selected chat after a held controls read and ignores the
   // Select B through the same rendered sidebar control a user clicks.
   (w.document.querySelector(`#sessionList [data-id="${second.id}"] [data-session-select]`) as HTMLElement).click();
   await waitFor(() => expect(w.document.querySelector('.sess.is-sel')?.getAttribute('data-id')).toBe(second.id));
-  expect(pending.map(request => request.id)).toEqual([first.id]);
-
-  // A's read completes after the selection changed. Its distinctive status must not be painted;
-  // the single trailing read must now belong to B.
-  pending[0]!.resolve({ ok: true, data: { sessionId: first.id, blocked: 'worker', automation: 'off' } });
+  // B's read is not queued behind A's: a held read for the old chat cannot block the new one.
   await waitFor(() => expect(pending.map(request => request.id)).toEqual([first.id, second.id]));
+
+  // A's read completes after the selection changed. Its distinctive status must not be painted.
+  pending.find(request => request.id === first.id)!.resolve({ ok: true, data: { sessionId: first.id, blocked: 'worker', automation: 'off' } });
+  await settle();
   const status = w.document.getElementById('sessionControlStatus')!;
   expect(status.textContent).not.toContain('This sub-agent is managed by its prime.');
   expect(status.textContent).not.toContain('This chat is blocked.');
 
-  pending[1]!.resolve({ ok: true, data: { sessionId: second.id, blocked: 'blocked', automation: 'off' } });
+  pending.find(request => request.id === second.id)!.resolve({ ok: true, data: { sessionId: second.id, blocked: 'blocked', automation: 'off' } });
   await waitFor(() => expect(status.textContent).toContain('This chat is blocked.'));
   expect(status.textContent).not.toContain('This sub-agent is managed by its prime.');
 });
@@ -581,19 +581,20 @@ it('ignores a stale controls response when selection changes A→B→A before th
   await waitFor(() => expect(w.document.querySelector('.sess.is-sel')?.getAttribute('data-id')).toBe(second.id));
   (w.document.querySelector(`#sessionList [data-id="${first.id}"] [data-session-select]`) as HTMLElement).click();
   await waitFor(() => expect(w.document.querySelector('.sess.is-sel')?.getAttribute('data-id')).toBe(first.id));
-  expect(pending.map(request => request.id)).toEqual([first.id]);
+  // Each selection change starts its own read instead of waiting behind the held one.
+  await waitFor(() => expect(pending.map(request => request.id)).toEqual([first.id, second.id, first.id]));
 
   const status = w.document.getElementById('sessionControlStatus')!;
   pending[0]!.resolve({ ok: true, data: { sessionId: first.id, blocked: 'worker', automation: 'off' } });
   // The stale A result must be fenced by selectionGeneration even though selectedId is A again.
-  await waitFor(() => expect(pending.map(request => request.id)).toEqual([first.id, first.id]));
+  await settle();
   expect(status.textContent).not.toContain('This sub-agent is managed by its prime.');
   expect(status.textContent).not.toContain('This chat is blocked.');
 
-  pending[1]!.resolve({ ok: true, data: { sessionId: first.id, blocked: 'blocked', automation: 'off' } });
+  pending[2]!.resolve({ ok: true, data: { sessionId: first.id, blocked: 'blocked', automation: 'off' } });
   await waitFor(() => expect(status.textContent).toContain('This chat is blocked.'));
   expect(status.textContent).not.toContain('This sub-agent is managed by its prime.');
-  expect(pending.map(request => request.id)).toEqual([first.id, first.id]);
+  expect(pending.map(request => request.id)).toEqual([first.id, second.id, first.id]);
 });
 
 it('follows a trailing controls read when the held read rejects after selecting another chat', async () => {
@@ -610,23 +611,24 @@ it('follows a trailing controls read when the held read rejects after selecting 
   chat.chatApply(state);
   await waitFor(() => expect(pending.map(request => request.id)).toEqual([first.id]));
 
-  // Selecting B queues its read behind A's in-flight IPC request.
+  // Selecting B starts its own read; A's held request no longer gates it.
   (w.document.querySelector(`#sessionList [data-id="${second.id}"] [data-session-select]`) as HTMLElement).click();
   await waitFor(() => expect(w.document.querySelector('.sess.is-sel')?.getAttribute('data-id')).toBe(second.id));
-  expect(pending.map(request => request.id)).toEqual([first.id]);
-
-  // A rejects at the IPC boundary. Every queued/void caller must follow the one trailing B read.
-  pending[0]!.reject(new Error('IPC channel closed transiently'));
   await waitFor(() => expect(pending.map(request => request.id)).toEqual([first.id, second.id]));
-  // A push while pass two is executing must link a third pass, not lose it when pass two rejects.
+
+  // A rejects at the IPC boundary. Its abandoned chain must not disturb B's read.
+  pending[0]!.reject(new Error('IPC channel closed transiently'));
+  await settle();
+  expect(pending.map(request => request.id)).toEqual([first.id, second.id]);
+  // A push while B's pass is executing must link a third pass, not lose it when B's pass rejects.
   chat.chatApply(state);
   expect(pending).toHaveLength(2);
   const status = w.document.getElementById('sessionControlStatus')!;
   expect(status.textContent).not.toContain('This sub-agent is managed by its prime.');
   expect(status.textContent).not.toContain('This chat is blocked.');
 
-  pending[1]!.reject(new Error('second IPC attempt also failed'));
-  await waitFor(() => expect(pending.map(request => request.id)).toEqual([first.id, second.id, second.id]));
+  pending[1]!.resolve({ ok: true, data: { sessionId: second.id, blocked: 'worker', automation: 'off' } });
+  await waitFor(() => expect(pending).toHaveLength(3));
   pending[2]!.resolve({ ok: true, data: { sessionId: second.id, blocked: 'blocked', automation: 'off' } });
   await waitFor(() => expect(status.textContent).toContain('This chat is blocked.'));
   expect(status.textContent).not.toContain('This sub-agent is managed by its prime.');
