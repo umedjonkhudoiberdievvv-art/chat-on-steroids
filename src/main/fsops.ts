@@ -138,7 +138,17 @@ const MAX_DIFF_READ_BYTES = 8 * 1024 * 1024;
  * before the check.
  */
 async function openPinned(realPath: string, flags: number): Promise<FileHandle> {
-  const handle = await fs.open(realPath, flags | (fsConstants.O_NOFOLLOW ?? 0), 0o666);
+  let handle: FileHandle;
+  try {
+    handle = await fs.open(realPath, flags | (fsConstants.O_NOFOLLOW ?? 0), 0o666);
+  } catch (err) {
+    // POSIX refuses a final symlink at open time with ELOOP; report it as the same domain
+    // error the identity check below throws, so callers see one refusal on every platform.
+    if ((err as NodeJS.ErrnoException).code === 'ELOOP') {
+      throw new FsOpError('The file changed while it was being written; refusing to follow the new path');
+    }
+    throw err;
+  }
   try {
     const [byHandle, byPath] = await Promise.all([
       handle.stat({ bigint: true }),
@@ -151,6 +161,20 @@ async function openPinned(realPath: string, flags: number): Promise<FileHandle> 
   } catch (err) {
     await handle.close();
     throw err;
+  }
+}
+
+/**
+ * Writes every byte, looping on short writes. A single `write` may persist less than the
+ * whole buffer (a full disk on a large file, a quota, some network filesystems) and still
+ * resolve; treating that as success would report a truncated file as written.
+ */
+async function writeAll(handle: FileHandle, buffer: Buffer, position: number | null): Promise<void> {
+  let written = 0;
+  while (written < buffer.length) {
+    const { bytesWritten } = await handle.write(buffer, written, buffer.length - written, position === null ? null : position + written);
+    if (bytesWritten === 0) throw new FsOpError('The file could not be written completely');
+    written += bytesWritten;
   }
 }
 
@@ -180,7 +204,7 @@ export async function replaceTextFile(
     }
     const encoded = encodeText(content, format, true);
     await handle.truncate(0);
-    await handle.write(encoded, 0, encoded.length, 0);
+    await writeAll(handle, encoded, 0);
     return {
       bytes: encoded.length,
       delta:
@@ -210,7 +234,7 @@ export async function appendTextFile(realPath: string, content: string): Promise
       format = formatOfHead(head, bytesRead);
     }
     const encoded = encodeText(content, format, false);
-    await handle.write(encoded, 0, encoded.length, null);
+    await writeAll(handle, encoded, null);
     return { bytes: encoded.length, added: countTextLines(content) };
   } finally {
     await handle.close();

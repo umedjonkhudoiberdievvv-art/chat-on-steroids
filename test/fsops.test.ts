@@ -288,6 +288,31 @@ describe('editTextFile', () => {
     expect(await fs.readFile(target, 'utf8')).toBe('keep\n');
   });
 
+  it('writes the whole buffer after a short write', async () => {
+    const file = at('short-write.txt');
+    await fs.writeFile(file, 'old\n', 'utf8');
+    const open = fs.open.bind(fs);
+    vi.spyOn(fs, 'open').mockImplementation((async (...args: any[]) => {
+      const handle = await (open as any)(...args);
+      const write = handle.write.bind(handle);
+      let shortened = false;
+      handle.write = async (buffer: any, offset: number, length: number, position: number | null) => {
+        if (!shortened && length > 1) {
+          shortened = true;
+          return write(buffer, offset, 1, position);
+        }
+        return write(buffer, offset, length, position);
+      };
+      return handle;
+    }) as any);
+    try {
+      await replaceTextFile(file, 'new content\n');
+    } finally {
+      vi.restoreAllMocks();
+    }
+    expect(await fs.readFile(file, 'utf8')).toBe('new content\n');
+  });
+
   it('refuses to edit a binary file', async () => {
     await expect(
       editTextFile(at('binary.bin'), [{ oldText: 'PK', newText: 'ZZ' }])
