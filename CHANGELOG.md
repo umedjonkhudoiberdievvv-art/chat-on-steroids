@@ -22,6 +22,10 @@ A second review of the 2.1.60 tree closed the remaining Goal reply-ledger durabi
 
 ### 🐞 Fixed
 - **Two background tab releases settle instead of rejecting unhandled.** Retrying a waiting tab release, and releasing tabs after the ChatGPT page turned Goal or Loop off, could reject with nothing attached; the failure is now logged and the retry is not silently lost.
+- **The popup's toggles match what is stored.** A failed overwrite write rolls both the checkbox and the stored value back, and a custody read that failed once is retried instead of leaving the popup on stale state.
+
+### ⚡ Performance
+- **A history page reads the message store once.** For a closed session, drawing a page of history re-read every canonical message shard at each stage. It now reads one durable snapshot and reuses it: 732 → 225 ms for a 3,000-message page on the development machine.
 
 ### 🔧 For developers
 - App and extension are **2.1.61**.
