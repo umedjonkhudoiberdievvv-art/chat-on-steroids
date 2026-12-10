@@ -20502,7 +20502,7 @@ describe('app requests to stop one exact active turn', () => {
   it('keeps a pageless held turn open when /events renews the same turn during the controls read (#2284)', async () => {
     const { stopSessionTurn, sessionControlsFor } = await import('../src/main/bridge.js');
     const { promises: fs } = await import('node:fs');
-    const conversationId = 'e8888888-aaaa-4bbb-8ccc-666666666666';
+    const conversationId = 'e8888888-aaaa-4bbb-8ccc-777777777777';
     vi.useFakeTimers();
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });

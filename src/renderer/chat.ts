@@ -1061,7 +1061,7 @@ let detailSatisfiedPushSeq = -1;
 let controlsRefreshNeeded = false;
 /** One controls read plus a linked chain of coalesced trailing reads. Each queued pass has an
  *  explicit successor so a waiter never has to infer ownership from a mutable global pointer. */
-type ControlsRefreshTask = { promise: Promise<void>; successor: ControlsRefreshTask | null; started: boolean; settled: boolean };
+type ControlsRefreshTask = { promise: Promise<void>; successor: ControlsRefreshTask | null; started: boolean; settled: boolean; selection: number };
 let controlsRefreshTask: ControlsRefreshTask | null = null;
 /** Transcript owners named by `session:changed` pushes that no catalog refresh has consumed yet. */
 let changedTranscripts: { all: boolean; ids: Set<string> } = { all: false, ids: new Set() };
@@ -3796,6 +3796,10 @@ const RUNNING_CONTROLS_RECHECK_MS = 20_000;
 /** @internal Exported so the renderer's promise/retry contract can be tested directly. */
 export function refreshSessionControls(): Promise<void> {
   let root = controlsRefreshTask;
+  // A read for a previous selection may never answer (a hung IPC). Queuing the new selection
+  // behind it would leave the new chat's controls blank forever, so that chain is abandoned:
+  // its generation guards keep a late answer from painting over the new owner.
+  if (root && root.selection !== selectionGeneration) { controlsRefreshTask = null; root = null; }
   if (root) {
     let tail = root;
     while (tail.successor) tail = tail.successor;
@@ -3820,7 +3824,7 @@ export function refreshSessionControls(): Promise<void> {
 }
 
 function createControlsRefreshTask(after?: Promise<void>): ControlsRefreshTask {
-  const task: ControlsRefreshTask = { promise: Promise.resolve(), successor: null, started: false, settled: false };
+  const task: ControlsRefreshTask = { promise: Promise.resolve(), successor: null, started: false, settled: false, selection: selectionGeneration };
   const run = () => {
     const work = refreshSessionControlsNow();
     // Calls made in the same turn share this read; only a call arriving after the turn

@@ -759,7 +759,11 @@ it.each(['.project-menu'])('keeps keyboard focus on a project row button (%s) ac
   const before = control();
   before.focus();
   expect(doc.activeElement).toBe(before);
-  mounted.push(structuredClone(mounted.state));
+  // A repaint now happens only for a sidebar-relevant change (#2400), so toggle a policy the
+  // sidebar paints instead of pushing an identical state that no longer rebuilds it.
+  const next = structuredClone(mounted.state);
+  next.config.multiAgent.strictChatAllowlist = !next.config.multiAgent.strictChatAllowlist;
+  mounted.push(next);
   await settle();
   expect(control()).not.toBe(before); // the repaint really replaced the row
   expect(doc.activeElement).toBe(control());

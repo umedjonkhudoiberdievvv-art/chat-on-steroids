@@ -39,7 +39,7 @@ A review of the 2.1.59 tree fixed correctness and hardening gaps across sessions
 - **#2425 — Stop ends a turn no browser page holds.** A stuck open turn no longer keeps the chat busy forever; the given-up path checks that the turn's activity and tools have expired.
 - **#2438 — a ChatGPT Project opens from the new sidebar.** The native Project entry is found in the current interface as well as the old one.
 - **#2449 — no console window flashes on Windows.** The vendored `codex.exe` is launched without opening a terminal window.
-- **#2399 / #2400 — less repeated work in the extension and the renderer.** Computed styles and turn scans are cached with invalidation, and controls refreshes in the same tick share one read instead of queuing two.
+- **#2399 / #2400 — less repeated work in the extension and the renderer.** Computed styles and turn scans are cached with invalidation, controls refreshes in the same tick share one read, and a read left hanging for a previous chat no longer blocks the selected chat's controls.
 - **Patch application is atomic and rolls back.** File updates write a temporary file, sync it and rename it; every apply path takes rollback snapshots, so an ENOSPC or a concurrent change cannot leave a silently half-written file.
 - **A command timeout always settles.** `exec` resolves after the deadline even when a grandchild inherited stdout and keeps the pipe open.
 - **Ambiguous fuzzy matches are refused.** The seek sequence counts matches instead of patching the first duplicate.

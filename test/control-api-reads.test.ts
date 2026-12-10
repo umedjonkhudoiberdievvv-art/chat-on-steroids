@@ -652,7 +652,7 @@ describe('input outbox', () => {
     expect(JSON.stringify(all.body)).not.toContain(apiKey);
     expect(Object.keys(row).sort()).toEqual([
       'attachments', 'automatic', 'cancelledByUser', 'conversationId', 'createdAt', 'deliveredAt', 'deliveredSessionId', 'delivery',
-      'dueAt', 'error', 'id', 'images', 'messageId', 'mode', 'model', 'offeredAt', 'purpose', 'queueOrder', 'reasoningEffort',
+      'dismissedAt', 'dueAt', 'error', 'id', 'images', 'messageId', 'mode', 'model', 'offeredAt', 'purpose', 'queueOrder', 'reasoningEffort',
       'requiresAuthorization', 'sendAuthorizedAt', 'sessionId', 'state', 'text', 'transportIntent'
     ]);
     expect(row.delivery).toBe('pending');
