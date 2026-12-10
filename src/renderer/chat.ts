@@ -9545,6 +9545,14 @@ function scheduledLabel(entry: { scheduled?: { dueAt: number; late: boolean } })
     : t('Scheduled');
 }
 
+/** #2440: Send was authorized but no receipt proves delivery. The person may have checked
+ *  ChatGPT and decided it never arrived; retiring it must never resend it. */
+function dismissibleUnconfirmed(entry: InputEntry): boolean {
+  return entry.purpose !== 'decision' && entry.deliveredAt === undefined && entry.messageId === undefined &&
+    !entry.historyRecorded && !entry.historyAnchored && entry.sendAuthorizedAt !== undefined &&
+    (entry.state === 'tool' || entry.state === 'sent');
+}
+
 function inputMessageRow(entry: InputEntry, notice: boolean): HTMLElement {
   const row = el('div', 'pending-message');
   const delivered = !entry.error && entry.deliveredAt !== undefined && ['sent', 'tool'].includes(entry.state);
@@ -9630,6 +9638,17 @@ function inputMessageRow(entry: InputEntry, notice: boolean): HTMLElement {
       void refreshInputQueue();
     };
     row.append(cancel);
+  }
+  if (dismissibleUnconfirmed(entry)) {
+    const dismiss = dockAction(() => t("Dismiss unconfirmed message"), 'i-x', () => {});
+    ui(dismiss, 'title', () => t("It was not confirmed as delivered. Retiring it will never resend it."));
+    dismiss.onclick = async () => {
+      dismiss.disabled = true;
+      const result = await run(api.cancelInput(entry.id, true));
+      if (result) dismissInputNotice(entry.id); else dismiss.disabled = false;
+      void refreshInputQueue();
+    };
+    row.append(dismiss);
   }
   if (entry.state === 'queued' && (entry.error?.startsWith('Message queued. Browser startup failed:') ||
       entry.error?.startsWith('Message queued. Finish Setup to send:') || entry.error?.startsWith('Local chat setup failed:'))) {

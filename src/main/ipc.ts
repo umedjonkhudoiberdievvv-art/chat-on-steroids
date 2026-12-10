@@ -2421,7 +2421,10 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     return sent;
   });
   handle('sessions:editInput', async (payload) => { const { id, text, afterTurn } = z.object({ id: z.string().uuid(), text: inputArgs.shape.text, afterTurn: z.boolean().optional() }).parse(payload); return editQueuedInput(id, text, afterTurn); });
-  handle('sessions:cancelInput', async (payload) => cancelDesktopInput(z.object({ id: z.string().uuid() }).parse(payload).id));
+  handle('sessions:cancelInput', async (payload) => {
+    const { id, dismissUnconfirmed } = z.object({ id: z.string().uuid(), dismissUnconfirmed: z.boolean().optional() }).parse(payload);
+    return cancelDesktopInput(id, { dismissUnconfirmed });
+  });
   handle('sessions:inputAutomation', async payload => {
     const { id, mode, loopAfterTurn } = z.object({ id: z.string().uuid(), mode: z.enum(['off', 'goal', 'loop']), loopAfterTurn: z.boolean().optional() }).parse(payload);
     return setInputAutomation(id, mode, loopAfterTurn);

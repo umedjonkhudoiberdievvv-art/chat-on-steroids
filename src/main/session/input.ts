@@ -156,6 +156,8 @@ const entrySchema = inputArgs.extend({
   pickupRecovery: z.object({ attempts: z.number().int().min(0).max(BROWSER_PICKUP_ATTEMPT_LIMIT),
     nextAt: z.number().int().positive().optional(), stoppedAt: z.number().int().positive().optional() }).optional(),
   cancelledByUser: z.literal(true).optional(),
+  /** The person retired a row whose delivery could not be confirmed; it is never sent again. */
+  dismissedAt: z.number().optional(),
   error: z.string().max(200).optional(),
   owner: z.string().nullable(),
   createdAt: z.number(),
@@ -1503,17 +1505,32 @@ async function publishHistory(): Promise<void> {
     catch { /* the durable delivery receipt remains; canonical retry is idempotent */ }
   }
 }
-export function cancelInput(id: string): Promise<boolean> {
+export function cancelInput(id: string, options: { dismissUnconfirmed?: boolean } = {}): Promise<boolean> {
   return serial(async () => {
     const current = await load();
     const selected = current.find((entry) => entry.id === id);
     const found = selected && (companionOf(current, selected) ?? selected);
-    if (!found || !['queued', 'browser', 'failed', 'cancelled'].includes(found.state)) return false;
-    await commit(current.map((entry) => sameDelivery(found, entry) ? { ...entry, state: 'cancelled', cancelledByUser: true,
-      error: found.state === 'browser' ? found.requiresAuthorization && found.sendAuthorizedAt === undefined
-        ? 'Not sent: this delivery was cancelled before Send was authorized.'
-        : 'Cancelled locally. Delivery to ChatGPT is unconfirmed; the message may already have been sent.'
-        : found.state === 'queued' ? undefined : entry.error } : entry));
+    if (!found) return false;
+    const cancellable = ['queued', 'browser', 'failed', 'cancelled'].includes(found.state);
+    // #2440: a row whose Send was authorized but whose receipt never arrived may already be in
+    // ChatGPT. It is never resent, but the person who checked the chat may retire it explicitly.
+    // Only unproven delivery qualifies: a delivered or recorded row keeps its receipt.
+    const dismissible = options.dismissUnconfirmed === true && found.purpose !== 'decision' &&
+      found.deliveredAt === undefined && found.messageId === undefined &&
+      !found.historyRecorded && !found.historyAnchored && deliveryProof(found) === 'unconfirmed';
+    if (!cancellable && !dismissible) return false;
+    const dismissedAt = Date.now();
+    await commit(current.map((entry) => sameDelivery(found, entry)
+      ? cancellable
+        ? { ...entry, state: 'cancelled', cancelledByUser: true,
+          error: found.state === 'browser' ? found.requiresAuthorization && found.sendAuthorizedAt === undefined
+            ? 'Not sent: this delivery was cancelled before Send was authorized.'
+            : 'Cancelled locally. Delivery to ChatGPT is unconfirmed; the message may already have been sent.'
+            : found.state === 'queued' ? undefined : entry.error }
+        : { ...entry, state: 'cancelled', cancelledByUser: true, dismissedAt,
+          error: 'Dismissed by the person: delivery was never confirmed. It will not be resent.' }
+      : entry));
+    if (dismissible) logInfo(`input ${id}: dismissed after unconfirmed delivery; it will not be resent`);
     decisionWaiters.get(id)?.reject(new Error('goal_browser_cancelled'));
     decisionWaiters.delete(id);
     await removeWithdrawnOpening(entries!.find(row => row.id === found.id)!, entries!);

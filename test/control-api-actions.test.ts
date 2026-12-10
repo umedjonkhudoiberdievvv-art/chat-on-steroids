@@ -905,6 +905,34 @@ describe('cancelling', () => {
     }
   });
 
+  it('retires an unconfirmed message only when the person asks, and never resends it (#2440)', async () => {
+    const unconfirmed = row({ text: 'maybe sent', state: 'tool', owner: 'req-1', conversationId: CHAT, offeredAt: 5, sendAuthorizedAt: 6 });
+    await seed([unconfirmed]);
+
+    const refused = await post('/v1/inputs/' + unconfirmed.id + '/cancel');
+    expect(refused.status).toBe(409);
+    expect(refused.body.error).toBe('not_cancellable');
+    expect((await outbox()).find(entry => entry.id === unconfirmed.id)?.state).toBe('tool');
+
+    const dismissed = await post('/v1/inputs/' + unconfirmed.id + '/cancel', { dismiss: true });
+    expect(dismissed.status).toBe(200);
+    expect(dismissed.body).toMatchObject({ cancelled: false, dismissed: true,
+      input: { id: unconfirmed.id, state: 'cancelled', delivery: 'unconfirmed', cancelledByUser: true } });
+    expect(dismissed.body.input.dismissedAt).toEqual(expect.any(Number));
+    expect((await outbox()).find(entry => entry.id === unconfirmed.id)).toMatchObject({ state: 'cancelled', dismissedAt: expect.any(Number) });
+
+    // A replay of the same id names the retired row; it is never sent again.
+    const sends = vi.spyOn(startInput, 'sendDesktopInput');
+    try {
+      const replay = await post('/v1/inputs', { id: unconfirmed.id, sessionId: chatSession, text: 'maybe sent' });
+      expect(replay.status).toBe(200);
+      expect(replay.body.input.state).toBe('cancelled');
+      expect(sends).not.toHaveBeenCalled();
+    } finally {
+      sends.mockRestore();
+    }
+  });
+
   it('withdraws a message that was claimed before Send was authorized, and refuses one after', async () => {
     const claimed = row({ text: 'claimed', state: 'browser', owner: 'page', conversationId: CHAT, offeredAt: Date.now(), requiresAuthorization: true });
     const otherSession = await makeSession('Chat four', 'chat-actions-4');

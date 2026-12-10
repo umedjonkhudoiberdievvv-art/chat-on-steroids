@@ -63,7 +63,9 @@ const sendBody = z
   .refine((body) => body.sessionId === undefined || body.projectId === undefined, { path: ['projectId'], message: 'a project belongs to a new chat' })
   .refine((body) => (body.model === undefined) === (body.reasoningEffort === undefined), { path: ['reasoningEffort'], message: 'model and reasoningEffort go together' });
 
-const cancelBody = z.object({}).strict();
+// #2440: `dismiss` retires a row whose delivery was never confirmed. It is not a cancel:
+// the message may be in ChatGPT, and the app never resends it.
+const cancelBody = z.object({ dismiss: z.boolean().optional() }).strict();
 
 // Stop names the exact answer it ends (`live.activeTurnId`), so a late request never stops a newer one.
 const stopBody = z.object({ turnId: z.string().min(1).max(256) }).strict();
@@ -216,7 +218,7 @@ const notCancellable = (row: InputEntry, detail?: string): ActionReply => ({
 });
 
 async function cancel(id: string, rawBody: unknown): Promise<ActionReply> {
-  parse(cancelBody, rawBody);
+  const body = parse(cancelBody, rawBody);
   const row = await find(id);
   if (!row || row.purpose === 'decision') throw new RequestError(404, 'input_not_found');
   await controllable(row.sessionId);
@@ -225,7 +227,18 @@ async function cancel(id: string, rawBody: unknown): Promise<ActionReply> {
   // are: a message whose Send was authorized may already be in ChatGPT, and withdrawing it here
   // would free its chat for a second copy. Nothing is reported as cancelled unless the row is
   // provably not sent afterwards.
-  if (row.state === 'sent' || row.state === 'tool') return notCancellable(row, 'already handed to ChatGPT');
+  if (row.state === 'sent' || row.state === 'tool') {
+    // #2440: the person may explicitly retire a row whose delivery was never confirmed. This
+    // records that decision and never resends it; it does not claim the message was not sent.
+    if (body.dismiss !== true || !await cancelDesktopInput(id, { dismissUnconfirmed: true })) {
+      return notCancellable(row, 'already handed to ChatGPT');
+    }
+    const retired = await find(id);
+    if (!retired || retired.dismissedAt === undefined) return notCancellable(retired ?? row, 'it could not be retired');
+    logInfo(`control API: message ${id} dismissed with unconfirmed delivery; it will not be resent`);
+    const dismissed: ControlApiCancelResult = { input: projectInput(retired), cancelled: false, dismissed: true };
+    return { status: 200, body: dismissed };
+  }
   if (row.state === 'cancelled' || row.state === 'failed') {
     const already: ControlApiCancelResult = { input: projectInput(row), cancelled: false };
     return { status: 200, body: already };

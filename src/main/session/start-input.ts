@@ -64,10 +64,10 @@ async function deliver(entry: InputEntry, signal: AbortSignal, retry = false): P
 // Only transient startup work lives here; the outbox owns accepted messages.
 const starting = new Map<string, AbortController>();
 let stopped = false;
-export async function cancelDesktopInput(id: string): Promise<boolean> {
+export async function cancelDesktopInput(id: string, options: { dismissUnconfirmed?: boolean } = {}): Promise<boolean> {
   const start = starting.get(id);
   start?.abort(new Error('Input cancelled'));
-  return await cancelInput(id) || !!start;
+  return await cancelInput(id, options) || !!start;
 }
 export async function retireDesktopOpening(sessionId: string): Promise<void> {
   for (const id of await retireRemovedOpening(sessionId)) starting.get(id)?.abort(new Error('Input cancelled'));

@@ -445,6 +445,7 @@ export function projectInput(entry: InputEntry): ControlApiInput {
     sendAuthorizedAt: entry.sendAuthorizedAt ?? null,
     requiresAuthorization: entry.requiresAuthorization === true,
     cancelledByUser: entry.cancelledByUser === true,
+    dismissedAt: entry.dismissedAt ?? null,
     queueOrder: entry.queueOrder ?? null,
     model: entry.model,
     reasoningEffort: entry.reasoningEffort,

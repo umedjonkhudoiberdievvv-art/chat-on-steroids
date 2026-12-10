@@ -330,6 +330,8 @@ export interface ControlApiInput {
   sendAuthorizedAt: number | null;
   requiresAuthorization: boolean;
   cancelledByUser: boolean;
+  /** Set when the person retired a row whose delivery was never confirmed; it is never resent. */
+  dismissedAt?: number | null;
   queueOrder: number | null;
   model: string | null;
   reasoningEffort: string | null;
@@ -403,6 +405,8 @@ export interface ControlApiCancelResult {
   input: ControlApiInput;
   /** False when the row was already cancelled or failed. `input.delivery` says whether it may have been sent. */
   cancelled: boolean;
+  /** True when the person retired a row whose delivery was never confirmed. It is never resent. */
+  dismissed?: boolean;
 }
 
 export interface ControlApiStopResult {
