@@ -397,9 +397,11 @@ async function linkIntoDiscoveryRoot(link: string, roots: Candidate[]): Promise<
 }
 
 export async function listSkillLibrary(scope: SkillLibraryScope = {}, runtime: SkillLibraryRuntime = DEFAULT_RUNTIME): Promise<SkillLibrary> {
-  const managed = scope.managedFromCatalog
+  // Keep the exact routed catalog from entry. A cold ordinary call also queues
+  // behind a pending initSkillsPath before taking the root.
+  const initial = scope.managedFromCatalog
     ? skillCatalogSnapshot().map(({ revision: _revision, ...summary }) => summary)
-    : await listSkills();
+    : skillsDirectory() ? null : await listSkills({ fullMetadata: true });
   const library: SkillLibrary = { skills: [], roots: [], errors: [], includeInstructions: true };
   const root = skillsDirectory();
   if (!root) return library;
@@ -469,10 +471,12 @@ export async function listSkillLibrary(scope: SkillLibraryScope = {}, runtime: S
     for (const rule of config.rules) if (rule.name === name || (rule.path && samePath(rule.path, file))) value = rule.enabled;
     return value;
   };
+  // Scan after any slow plugin refresh. One validated read supplies both short and full
+  // metadata; explicit invocation still re-opens the selected Skill and checks enablement.
+  const managed = initial ?? await listSkills({ fullMetadata: true });
   const seen = new Set((await disabledManagedSkillTargets()).map(identity));
   for (const summary of managed) {
     const directory = path.join(root, summary.id), file = path.join(directory, 'SKILL.md');
-    const document = scope.managedFromCatalog ? null : await readSkill(summary.id);
     let seenFile = file;
     try {
       const directoryStat = await fs.lstat(directory);
@@ -483,12 +487,10 @@ export async function listSkillLibrary(scope: SkillLibraryScope = {}, runtime: S
           : null;
         if (linked) seenFile = path.join(linked.real, 'SKILL.md');
       }
-    } catch { /* readSkill already owns validity; dedupe must not widen filesystem authority. */ }
-    let metadata = { name: summary.name, description: summary.description };
-    if (document) try { metadata = { ...metadata, ...parseSkillFrontmatter(document.text) }; } catch { /* Existing plain Markdown remains supported. */ }
-    if (!enabled(metadata.name, file)) continue;
+    } catch { /* The managed catalog owns validity; dedupe must not widen filesystem authority. */ }
+    if (!enabled(summary.name, file)) continue;
     const extra = await interfaceFor(directory, true, library.errors, summary.id);
-    library.skills.push({ ...summary, ...metadata, ...extra, scope: 'managed', source: 'managed', managed: true });
+    library.skills.push({ ...summary, ...extra, scope: 'managed', source: 'managed', managed: true });
     seen.add(identity(seenFile));
   }
   let entries = 0, directories = 0;

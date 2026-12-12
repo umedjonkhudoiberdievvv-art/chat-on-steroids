@@ -1,7 +1,7 @@
 import type { AppApi } from '../preload/index.js';
 import { parseGitHubSkillUrl, type GitHubSkillUpdateCheck, type ManagedSkill } from '../shared/skills.js';
 import { $, el, icon, initCardMenuDismissal, run, toast } from './dom.js';
-import { t, tn, ui } from './i18n.js';
+import { currentLanguage, t, tn, ui } from './i18n.js';
 
 /** The managed CoS library only; project and user-discovered skills stay in composer discovery. */
 export function initSkillsLibrary(api: AppApi): () => void {
@@ -14,15 +14,34 @@ export function initSkillsLibrary(api: AppApi): () => void {
   let loadFailed = false;
   const checks = new Map<string, GitHubSkillUpdateCheck>();
   const checking = new Set<string>();
+  // Keep one card per current package, including while filtered out. The live i18n
+  // walker skips detached nodes, so a language change invalidates both collections.
+  const cards = new Map<string, { skill: ManagedSkill; card: HTMLElement; source: HTMLElement; menu: HTMLDetailsElement }>();
+  const recommendedCards = new Map<string, HTMLElement>();
+  let cardLanguage = currentLanguage();
+  let installedCount = -1;
+  const showCards = (host: HTMLElement, ordered: HTMLElement[]): void => {
+    // Filtering must not disconnect cards that still match: Chromium would lay
+    // their menus and text out again even when their DOM nodes were reused.
+    const keep = new Set<Element>(ordered);
+    for (const node of [...host.children]) if (!keep.has(node)) node.remove();
+    let cursor = host.firstElementChild;
+    for (const card of ordered) {
+      if (card === cursor) cursor = card.nextElementSibling;
+      else host.insertBefore(card, cursor);
+    }
+  };
   let linkTarget: ManagedSkill | null = null;
   const checkAgeMs = 15 * 60_000;
   let checkPass: Promise<void> | null = null;
   const installedRevision = (skill: ManagedSkill): string =>
     skill.origin ? `${skill.origin.ref} @ ${skill.origin.commit.slice(0, 12)}` : '';
 
-  const paintSource = (skill: ManagedSkill): void => {
-    const source = document.querySelector<HTMLElement>(`[data-skill-id="${skill.id}"] .skill-library-source`);
-    if (!source) return;
+  const paintSource = ({ id }: ManagedSkill): void => {
+    const row = cards.get(id);
+    if (!row) return;
+    // A check may finish while the card is hidden or after a new version replaced it.
+    const { source, skill } = row;
     if (!skill.origin) {
       source.className = 'skill-library-source is-local';
       source.replaceChildren(icon('i-folder'), el('span', '', () => t('Local')));
@@ -65,8 +84,10 @@ export function initSkillsLibrary(api: AppApi): () => void {
     section.hidden = available.length === 0;
     ui($('skillsRecommendedCount'), 'textContent', () => tn('{0} skill', '{0} skills', available.length));
     const host = $('skillsRecommended');
-    host.replaceChildren();
+    const ordered: HTMLElement[] = [];
     for (const entry of available) {
+      const cached = recommendedCards.get(entry.id);
+      if (cached) { ordered.push(cached); continue; }
       const card = el('article', 'plugin-card pet-library-card skill-library-card');
       card.dataset.recommendedSkillId = entry.id;
       const body = el('div', 'plugin-entry pet-library-entry');
@@ -80,36 +101,52 @@ export function initSkillsLibrary(api: AppApi): () => void {
       install.addEventListener('click', () => void (async () => {
         install.disabled = true;
         try { if (await update(api.installRecommendedSkill(entry.id))) toast(t('Skill added to your library')); }
-        finally { if (install.isConnected) install.disabled = false; }
+        finally { install.disabled = false; }
       })());
       foot.append(install);
       title.append(foot);
       body.append(artwork, title);
       card.append(body);
-      host.append(card);
+      recommendedCards.set(entry.id, card);
+      ordered.push(card);
     }
+    showCards(host, ordered);
   };
 
   const render = (): void => {
+    if (cardLanguage !== currentLanguage()) {
+      cards.clear(); recommendedCards.clear();
+      cardLanguage = currentLanguage();
+    }
     renderRecommended();
     const host = $('skillsInstalled');
     if (loadFailed) {
+      installedCount = -1;
       ui($('skillsCount'), 'textContent', () => '');
       host.replaceChildren(el('p', 'plugin-no-results muted', () => t('Skills could not be loaded.')));
       return;
     }
     const query = $<HTMLInputElement>('skillsSearch').value.trim().toLocaleLowerCase();
     const visible = skills.filter(skill => `${skill.id} ${skill.name} ${skill.description}`.toLocaleLowerCase().includes(query));
-    ui($('skillsCount'), 'textContent', () => tn('{0} skill', '{0} skills', skills.length));
-    host.replaceChildren();
+    if (installedCount !== skills.length) {
+      installedCount = skills.length;
+      ui($('skillsCount'), 'textContent', () => tn('{0} skill', '{0} skills', skills.length));
+    }
     if (!visible.length) {
       const empty = skills.length
         ? t('No skills match your search.')
         : t('No skills installed yet. Import a folder, SKILL.md, or GitHub link to get started.');
-      host.append(el('p', 'plugin-no-results muted', empty));
+      host.replaceChildren(el('p', 'plugin-no-results muted', empty));
       return;
     }
+    const ordered: HTMLElement[] = [];
     for (const skill of visible) {
+      const cached = cards.get(skill.id);
+      if (cached) {
+        if (cached.menu.open) cached.menu.open = false;
+        ordered.push(cached.card);
+        continue;
+      }
       const card = el('article', 'plugin-card pet-library-card skill-library-card');
       card.dataset.skillId = skill.id;
       card.dataset.skillEnabled = String(skill.enabled !== false);
@@ -161,7 +198,7 @@ export function initSkillsLibrary(api: AppApi): () => void {
               toast(t(skill.enabled === false ? 'Skill enabled' : 'Skill disabled'));
             }
           } finally {
-            if (toggleEnabled.isConnected) toggleEnabled.disabled = false;
+            toggleEnabled.disabled = false;
             if (keyboardFocus && applied &&
                 (document.activeElement === focusAfterDisable || document.activeElement === document.body)) {
               // A successful repaint replaces the menu that held keyboard focus.
@@ -175,17 +212,26 @@ export function initSkillsLibrary(api: AppApi): () => void {
       actions.append(toggleEnabled);
       const remove = el('button', 'btn plugin-destructive', () => t('Remove skill')) as HTMLButtonElement;
       remove.type = 'button'; remove.addEventListener('click', () => confirmRemove(skill));
-      actions.append(remove); menu.append(summary, actions); card.append(entry, menu); host.append(card);
+      actions.append(remove); menu.append(summary, actions); card.append(entry, menu);
+      cards.set(skill.id, { skill, card, source, menu });
+      ordered.push(card);
       paintSource(skill);
     }
+    showCards(host, ordered);
   };
 
   const setSkills = (next: ManagedSkill[]): void => {
     skills = next; loaded = true; loadFailed = false;
-    for (const [id, check] of checks) {
-      if (skills.find(skill => skill.id === id)?.origin?.revision !== check.originRevision) checks.delete(id);
+    const byId = new Map(skills.map(skill => [skill.id, skill]));
+    for (const [id, row] of cards) {
+      // Compare only on a fresh IPC response, never on each keystroke. A removed or
+      // changed package must not retain actions closed over its previous state.
+      if (JSON.stringify(row.skill) !== JSON.stringify(byId.get(id))) cards.delete(id);
     }
-    for (const id of checking) if (!skills.find(skill => skill.id === id)?.origin) checking.delete(id);
+    for (const [id, check] of checks) {
+      if (byId.get(id)?.origin?.revision !== check.originRevision) checks.delete(id);
+    }
+    for (const id of checking) if (!byId.get(id)?.origin) checking.delete(id);
     render();
   };
 

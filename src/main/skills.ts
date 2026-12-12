@@ -33,10 +33,13 @@ type FileIdentity = {
   ctimeMs: number;
 };
 
-type CatalogRecord = { summary: SkillSummary; identity: FileIdentity; revision: string; real: string };
+type Frontmatter = ReturnType<typeof parseSkillFrontmatter>;
+// Fresh scans can also serve the full picker metadata. publish() keeps only the bounded summary.
+type CatalogRecord = { summary: SkillSummary; identity: FileIdentity; revision: string; real: string; frontmatter?: Frontmatter };
 type SkillRecord = CatalogRecord & SkillDocument;
 
 const MAX_LIBRARY_ENTRIES = 256;
+const SKILL_READ_BATCH = 8;
 const SKILL_FILENAME = 'SKILL.md';
 const DISABLED_SKILLS_FILENAME = '.disabled-skills.json';
 const RESERVED_IDS = new Set(['prompt']);
@@ -186,13 +189,14 @@ function fallbackMetadata(lines: string[], id: string): { name: string; descript
   };
 }
 
-function metadataFor(text: string, id: string): { name: string; description: string } {
+function metadataFor(text: string, id: string): { name: string; description: string; frontmatter?: Frontmatter } {
   // Publish the same bounded YAML metadata that discovered Skills use. The older simple
   // scalar reader treats valid folded/literal descriptions as absent and substitutes body
   // prose, so metadata-only consumers see a different Skill from the explicit picker.
   try {
     const metadata = parseSkillFrontmatter(text);
     return {
+      frontmatter: metadata,
       name: oneLine(metadata.name, MAX_SKILL_NAME_CHARS),
       description: oneLine(metadata.description, MAX_SKILL_DESCRIPTION_CHARS)
     };
@@ -287,9 +291,10 @@ async function recordAt(candidateRoot: string, id: string, cached?: CatalogRecor
     }
     if (!snapshot && cached) return cached;
     if (!snapshot) return null;
-    const metadata = metadataFor(snapshot.text, id);
+    const { frontmatter, ...metadata } = metadataFor(snapshot.text, id);
     return {
       summary: { id, ...metadata, path: `/skills/${id}/${SKILL_FILENAME}` },
+      frontmatter,
       text: snapshot.text,
       real: fileReal,
       identity: snapshot.identity,
@@ -318,11 +323,18 @@ async function scan(candidateRoot: string, reuseMetadata = false): Promise<Catal
   const rootBefore = await assertManagedRoot(candidateRoot);
   const cached = new Map(reuseMetadata ? catalog.map(record => [record.summary.id, record] as const) : []);
   const records: CatalogRecord[] = [];
-  for (const name of await directoryNames(candidateRoot)) {
-    if (!validSkillId(name)) continue;
-    const record = await recordAt(candidateRoot, name, cached.get(name));
-    if (!record) continue;
-    records.push(record);
+  // Only independent package reads overlap. Keep the serial store, both root checks,
+  // per-file validation and the existing overflow boundary; never retain all bodies.
+  const names = (await directoryNames(candidateRoot)).filter(validSkillId);
+  for (let offset = 0; offset < names.length;) {
+    const batch = names.slice(offset, offset + Math.min(SKILL_READ_BATCH, MAX_SKILLS + 1 - records.length));
+    offset += batch.length;
+    const rows = await Promise.all(batch.map(name => recordAt(candidateRoot, name, cached.get(name))));
+    for (const row of rows) {
+      if (!row) continue;
+      const { summary, identity, revision, real, frontmatter } = row;
+      records.push({ summary, identity, revision, real, frontmatter });
+    }
     if (records.length > MAX_SKILLS) throw new Error('The Skills library supports at most 128 skills');
   }
   const rootAfter = await assertManagedRoot(candidateRoot);
@@ -365,8 +377,8 @@ function publish(records: CatalogRecord[]): void {
   catalog = records.map(({ summary, identity, revision, real }) => ({ summary: { ...summary }, identity, revision, real }));
 }
 
-function enabledCatalog(): CatalogRecord[] {
-  return catalog.filter(record => !disabledSkills.has(record.summary.id));
+function enabledCatalog(records = catalog): CatalogRecord[] {
+  return records.filter(record => !disabledSkills.has(record.summary.id));
 }
 
 /** Owner of persistent managed Skill enablement. Never rewrite source packages.
@@ -482,12 +494,12 @@ export function initSkillsPath(userData: string): Promise<void> {
   });
 }
 
-export function listSkills(): Promise<SkillSummary[]> {
+export function listSkills(options: { fullMetadata?: boolean } = {}): Promise<Array<SkillSummary & { shortDescription?: string }>> {
   return serial(async () => {
     if (!root) return [];
     const records = await scan(requiredRoot());
     publish(records);
-    return enabledCatalog().map(record => ({ ...record.summary }));
+    return enabledCatalog(records).map(record => ({ ...record.summary, ...(options.fullMetadata ? record.frontmatter : undefined) }));
   });
 }
 
@@ -506,14 +518,23 @@ export function refreshSkillRoutingCatalog(): Promise<Array<SkillSummary & { rev
   });
 }
 
+async function managedRows(directory: string, records: CatalogRecord[]): Promise<ManagedSkill[]> {
+  const result: ManagedSkill[] = [];
+  for (let offset = 0; offset < records.length; offset += SKILL_READ_BATCH) {
+    const batch = records.slice(offset, offset + SKILL_READ_BATCH);
+    result.push(...await Promise.all(batch.map(async ({ summary }) => ({
+      ...summary, origin: await originAt(directory, summary.id), enabled: !disabledSkills.has(summary.id)
+    }))));
+  }
+  return result;
+}
+
 export function listManagedSkills(): Promise<ManagedSkill[]> {
   return serial(async () => {
     if (!root) return [];
     const candidateRoot = requiredRoot();
     const records = await scan(candidateRoot);
-    const result: ManagedSkill[] = [];
-    for (const record of records) result.push({ ...record.summary, origin: await originAt(candidateRoot, record.summary.id),
-      enabled: !disabledSkills.has(record.summary.id) });
+    const result = await managedRows(candidateRoot, records);
     await assertManagedRoot(candidateRoot);
     publish(records);
     return result;
@@ -538,10 +559,7 @@ export function setManagedSkillEnabled(id: string, enabled: boolean): Promise<Ma
     // even if the following scan fails.
     const records = await scan(directory);
     publish(records);
-    const result: ManagedSkill[] = [];
-    for (const record of records) result.push({ ...record.summary, origin: await originAt(directory, record.summary.id),
-      enabled: !disabledSkills.has(record.summary.id) });
-    return result;
+    return managedRows(directory, records);
   });
 }
 

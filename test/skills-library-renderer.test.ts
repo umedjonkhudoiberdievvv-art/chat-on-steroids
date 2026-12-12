@@ -77,8 +77,14 @@ it('shows the managed library, imports both source shapes, filters and removes o
   await vi.waitFor(() => expect(w.document.querySelectorAll('.skill-library-card')).toHaveLength(2), { timeout: 10_000 });
   expect(skillsImport.mock.calls.map(call => call[0])).toEqual(['folder', 'file']);
   const search = w.document.getElementById('skillsSearch') as HTMLInputElement;
+  const fileCard = w.document.querySelector('[data-skill-id="file"]');
+  const folderCard = w.document.querySelector('[data-skill-id="folder"]');
   search.value = 'file'; search.dispatchEvent(new w.Event('input'));
   expect(w.document.querySelectorAll('.skill-library-card')).toHaveLength(1);
+  expect(w.document.querySelector('[data-skill-id="file"]')).toBe(fileCard);
+  search.value = ''; search.dispatchEvent(new w.Event('input'));
+  expect(w.document.querySelector('[data-skill-id="folder"]')).toBe(folderCard);
+  search.value = 'file'; search.dispatchEvent(new w.Event('input'));
   expect(w.document.getElementById('skillsCount')!.textContent).toContain('2 skills');
   (w.document.querySelector('[data-skill-id="file"] .plugin-destructive') as HTMLButtonElement).click();
   expect(w.document.getElementById('skillRemoveDialog')).not.toBeNull();
@@ -185,17 +191,30 @@ it('automatically checks an installed GitHub skill on page open without installi
   w.HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new w.Event('close')); };
   const origin = { kind: 'github' as const, url: 'https://github.com/acme/skills/tree/main/review', ref: 'main', directory: 'review', commit: 'a'.repeat(40), revision: 'b'.repeat(64), skillSha256: 'c'.repeat(64) };
   const installed: ManagedSkill[] = [{ id: 'review', name: 'Code Review', description: 'From GitHub.', path: '/skills/review/SKILL.md', origin }];
-  const listManagedSkills = vi.fn(async () => ({ ok: true as const, data: installed }));
-  const skillsCheckGithub = vi.fn(async () => ({ ok: true as const, data: [
-    { id: 'review', originRevision: origin.revision, state: 'available' as const, checkedAt: Date.now() }
-  ] }));
+  const listManagedSkills = vi.fn(async () => ({ ok: true as const, data: structuredClone(installed) }));
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  const skillsCheckGithub = vi.fn(async () => {
+    await pending;
+    return { ok: true as const, data: [
+      { id: 'review', originRevision: origin.revision, state: 'available' as const, checkedAt: Date.now() }
+    ] };
+  });
   const skillsUpdateGithub = vi.fn();
   const { initSkillsLibrary } = await import('../src/renderer/skills-library.js');
   const open = initSkillsLibrary({ listManagedSkills, skillsCheckGithub, skillsUpdateGithub } as any);
   await vi.waitFor(() => expect(w.document.querySelector('.skill-library-card')).not.toBeNull(), { timeout: 10_000 });
   expect(skillsCheckGithub).not.toHaveBeenCalled();
+  const card = w.document.querySelector('.skill-library-card')!;
   open();
   await vi.waitFor(() => expect(skillsCheckGithub).toHaveBeenCalledTimes(1), { timeout: 10_000 });
+  expect(w.document.querySelector('.skill-library-card')).toBe(card);
+  const filter = w.document.getElementById('skillsSearch') as HTMLInputElement;
+  filter.value = 'no results'; filter.dispatchEvent(new w.Event('input'));
+  expect(card.isConnected).toBe(false);
+  finish();
+  await vi.waitFor(() => expect(card.querySelector('.skill-library-source')!.textContent).toBe('Update available'));
+  filter.value = ''; filter.dispatchEvent(new w.Event('input'));
   await vi.waitFor(() => expect(w.document.querySelector('.skill-library-source')!.textContent).toBe('Update available'), { timeout: 10_000 });
   expect(skillsUpdateGithub).not.toHaveBeenCalled();
   (w.document.querySelector('.skill-library-update') as HTMLButtonElement).click();
@@ -230,6 +249,12 @@ it('offers recommended skills that are not installed yet and installs one on req
   const open = initSkillsLibrary(api as never); open();
   await vi.waitFor(() => expect(w.document.querySelectorAll('[data-recommended-skill-id]').length).toBe(2), { timeout: 10_000 });
   expect(w.document.getElementById('skillsRecommendedSection')!.hidden).toBe(false);
+  const recommendedCard = w.document.querySelector('[data-recommended-skill-id="code-review"]');
+  const search = w.document.getElementById('skillsSearch') as HTMLInputElement;
+  search.value = 'writing'; search.dispatchEvent(new w.Event('input'));
+  expect(recommendedCard!.isConnected).toBe(false);
+  search.value = ''; search.dispatchEvent(new w.Event('input'));
+  expect(w.document.querySelector('[data-recommended-skill-id="code-review"]')).toBe(recommendedCard);
   w.document.querySelector<HTMLButtonElement>('[data-recommended-skill-id="code-review"] .skill-recommended-install')!.click();
   await vi.waitFor(() => expect(w.document.querySelectorAll('[data-recommended-skill-id]').length).toBe(1), { timeout: 10_000 });
   expect(installRecommendedSkill).toHaveBeenCalledWith('code-review');
@@ -264,6 +289,9 @@ it('shows recommended skill descriptions in the interface language and finds the
     const search = w.document.getElementById('skillsSearch') as HTMLInputElement;
     search.value = 'befunde'; search.dispatchEvent(new w.Event('input'));
     await vi.waitFor(() => expect([...w.document.querySelectorAll<HTMLElement>('[data-recommended-skill-id]')].map(item => item.dataset.recommendedSkillId)).toEqual(['code-review']), { timeout: 10_000 });
+    setLanguage('en');
+    search.value = ''; search.dispatchEvent(new w.Event('input'));
+    expect(w.document.querySelector('[data-recommended-skill-id="clear-writing"] p.muted')?.textContent).toBe(writing.description);
   } finally { setLanguage('en'); }
 });
 

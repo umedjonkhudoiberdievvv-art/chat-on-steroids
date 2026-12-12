@@ -453,6 +453,38 @@ describe('managed Skills store', () => {
     }
   });
 
+  it('overlaps bounded package reads without changing catalog order', async () => {
+    const root = path.join(userData, 'skills');
+    const ids = Array.from({ length: 12 }, (_, i) => `skill-${String(i).padStart(2, '0')}`);
+    for (const id of [...ids].reverse()) {
+      await fs.mkdir(path.join(root, id));
+      await fs.writeFile(path.join(root, id, 'SKILL.md'), `# ${id}\n\nSteps`);
+    }
+    // Capture the first synchronous dispatch without depending on disk speed.
+    const original = rawFs.lstat.bind(rawFs);
+    let signal!: () => void, release!: () => void;
+    const entered = new Promise<void>(resolve => { signal = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let started = 0;
+    const spy = vi.spyOn(rawFs, 'lstat').mockImplementation((async (target: Parameters<typeof rawFs.lstat>[0], ...args: unknown[]) => {
+      if (ids.includes(path.basename(String(target)))) {
+        started++;
+        signal();
+        await gate;
+      }
+      return (original as (...values: unknown[]) => ReturnType<typeof rawFs.lstat>)(target, ...args);
+    }) as typeof rawFs.lstat);
+    const pending = listManagedSkills();
+    let dispatched: number;
+    try {
+      await Promise.race([entered, pending]);
+      dispatched = started;
+    } finally { release(); spy.mockRestore(); }
+    expect((await pending).map(row => row.id)).toEqual(ids);
+    expect(dispatched).toBeGreaterThan(1);
+    expect(dispatched).toBeLessThanOrEqual(8);
+  });
+
   it('loads a 114-skill managed library without the legacy 64-skill ceiling', async () => {
     const root = path.join(userData, 'skills');
     for (let index = 0; index < 114; index++) {

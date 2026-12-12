@@ -22,6 +22,26 @@ beforeEach(async () => {
 });
 afterEach(async () => { vi.unstubAllEnvs(); await removeTempDir(root); });
 
+it('reads each managed document once for the picker, preserving full metadata but not caching its body for invocation', async () => {
+  await saveConfig({ ...getConfig(), capabilities: { ...getConfig().capabilities, read: false } });
+  const file = path.join(root, 'skills/review/SKILL.md');
+  const name = 'R'.repeat(95), description = 'D'.repeat(270);
+  await write(file, `---\nname: ${name}\ndescription: ${description}\nmetadata:\n  short-description: Quick check\n---\nOLD_BODY`);
+  const opened = vi.spyOn(fs, 'open');
+  try {
+    const library = await listSkillLibrary();
+    expect(opened.mock.calls.filter(([target]) => path.basename(String(target)) === 'SKILL.md')).toHaveLength(1);
+    expect(library.skills[0]).toMatchObject({ id: 'review', name, description, shortDescription: 'Quick check' });
+    expect(JSON.stringify(library)).not.toContain('OLD_BODY');
+    const [brief] = await listSkills();
+    expect(brief!.name.length).toBeLessThan(name.length);
+    expect(brief!.description.length).toBeLessThan(description.length);
+    expect(brief).not.toHaveProperty('shortDescription');
+    await write(file, contents('Review', 'UPDATED_BODY'));
+    expect((await readLibrarySkill('review', {}, library)).text).toContain('UPDATED_BODY');
+  } finally { opened.mockRestore(); }
+});
+
 it('imports every resource and removes the whole package so it can be imported again', async () => {
   const source = path.join(root, 'sources', 'review');
   await write(path.join(source, 'SKILL.md'), contents('Review'));
