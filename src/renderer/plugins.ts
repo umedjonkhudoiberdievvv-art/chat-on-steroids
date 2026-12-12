@@ -10,6 +10,9 @@ let pluginsLoaded = false;
 /** The first snapshot failed and none arrived since: the list says so, also when the search repaints it. */
 let pluginsLoadFailed = false;
 let epoch = 0;
+const cardSearch = new WeakMap<Element, () => string>();
+const installedCards = new WeakMap<Element, { key: string; update: (next: PluginView) => void }>();
+const renderedCatalogs = new WeakMap<HTMLElement, string>();
 let appState: AppState | null = null;
 let applyAppState: (next: AppState) => void = () => {};
 const artwork = import.meta.glob('./plugin-icons/*.svg', { eager: true, query: '?url', import: 'default' }) as Record<string, string>;
@@ -50,18 +53,30 @@ function dialog(title: string | (() => string)): { box: HTMLDialogElement; body:
   const body = el('div', 'plugin-dialog-body'); box.append(head, body);
   box.addEventListener('close', () => box.remove()); document.body.append(box); box.showModal(); return { box, body };
 }
+/** A notification already holds the full snapshot. A late IPC reply must not repaint over it. */
+function acceptSnapshot(next: PluginSnapshot, refreshEqual = false): void {
+  if (pluginsLoaded && (next.schemaRevision < snapshot.schemaRevision ||
+    (!refreshEqual && next.schemaRevision === snapshot.schemaRevision))) return;
+  snapshot = next;
+  pluginsLoaded = true;
+  pluginsLoadFailed = false;
+  renderInstalled();
+}
 /**
  * While no snapshot has arrived yet, the newest request ending without one decides what the page shows: a
  * failed load says so, and a change that failed loads again rather than leaving "Loading…" for good. An older
  * request says nothing (CodeRabbit on #2002).
  */
 async function mutate(work: ReturnType<typeof window.api.pluginsSnapshot>, notify = true, load = false): Promise<boolean> {
-  const own = ++epoch; const result = await run(work);
+  const own = ++epoch;
+  const revision = pluginsLoaded ? snapshot.schemaRevision : -1;
+  const result = await run(work);
   if (!result) {
     if (own === epoch && !pluginsLoaded) { if (load) { pluginsLoadFailed = true; renderInstalled(); } else void refreshPlugins(); }
     return false;
   }
-  if (own === epoch) { snapshot = result; pluginsLoaded = true; pluginsLoadFailed = false; renderInstalled(); }
+  // Allow a manual read of the current revision, but not a duplicate of an intervening push.
+  if (own === epoch) acceptSnapshot(result, revision === result.schemaRevision);
   if (notify) toast(t("Plugin settings saved. Refresh {0} in ChatGPT to update its tools.", [pluginsConnectorName()]));
   return true;
 }
@@ -163,6 +178,30 @@ function showConnection(): void {
   body.append(actions);
   applyPluginsState(appState);
 }
+/** Keep the controls and their event listeners while typing. Hidden labels still follow language changes. */
+function filterCards(parent: HTMLElement, query: string, noMatches: () => string): void {
+  let any = false;
+  for (const card of parent.children) {
+    const text = cardSearch.get(card);
+    if (!text) continue;
+    const match = !query || text().toLowerCase().includes(query);
+    if (!match && !card.hasAttribute('hidden')) card.querySelector('details[open]')?.removeAttribute('open');
+    card.toggleAttribute('hidden', !match);
+    if (match) any = true;
+  }
+  const empty = parent.querySelector<HTMLElement>('.plugin-no-results');
+  if (any) empty?.remove();
+  else if (empty) ui(empty, 'textContent', noMatches);
+  else parent.append(el('p', 'plugin-no-results muted', noMatches));
+}
+function filterPlugins(): void {
+  if (!pluginsLoaded) return;
+  const query = $<HTMLInputElement>('pluginsSearch').value.trim().toLowerCase();
+  if (snapshot.plugins.length)
+    filterCards($('pluginsInstalled'), query, () => t("No installed plugins match your search."));
+  filterCards($('pluginsExplore'), query, () => query
+    ? t("No matching plugins available to add.") : t("All catalog plugins are installed. You can also add your own MCP server."));
+}
 function renderInstalled(): void {
   const list = $('pluginsInstalled');
   if (pluginsLoadFailed) {
@@ -170,23 +209,33 @@ function renderInstalled(): void {
     list.replaceChildren(el('p', 'plugin-no-results muted', () => t("Plugins could not be loaded.")));
     return;
   }
-  list.replaceChildren(); ui($('pluginsCount'), 'textContent', () => tn("{0} installed", "{0} installed", snapshot.plugins.length));
-  const query = $<HTMLInputElement>('pluginsSearch').value.trim().toLowerCase();
-  const matches = (name: string, description = '') => `${name} ${description}`.toLowerCase().includes(query);
+  while (list.children.length > snapshot.plugins.length) list.lastElementChild!.remove();
+  ui($('pluginsCount'), 'textContent', () => tn("{0} installed", "{0} installed", snapshot.plugins.length));
   if (!snapshot.plugins.length) {
     const empty = el('div', 'plugin-empty'); empty.append(art('custom'), el('h2', '', () => t("A little more possibility")), el('p', 'muted', () => t("Add a plugin below to bring memory, creative tools and browser automation into your chats.")), button(() => t("Add your first plugin"), showCatalog, true)); list.append(empty);
   }
-  for (const plugin of snapshot.plugins) {
+  for (const [index, row] of snapshot.plugins.entries()) {
+    let plugin = row;
     const recipe = snapshot.catalog.find(entry => entry.id === plugin.catalogId);
-    const description = recipe ? t(recipe.description) : (plugin.source.kind === 'remote' ? t("Your connected MCP server.") : t("Your local MCP integration."));
-    if (!matches(plugin.name, description)) continue;
+    const count = plugin.tools.filter(tool => tool.enabled).length;
+    // Key only the visible card, never serialize settings or the full tool list. Keep actions
+    // bound to the latest record even when a settings change does not affect the card itself.
+    const key = JSON.stringify([plugin.id, plugin.name, plugin.catalogId, plugin.source.kind, plugin.enabled,
+      plugin.status, plugin.error, plugin.tools.length, count, recipe?.icon, recipe?.description]);
+    const previous = list.children.item(index);
+    const retained = previous && installedCards.get(previous);
+    if (retained?.key === key) { retained.update(row); continue; }
     const card = el('article', 'plugin-card');
+    installedCards.set(card, { key, update: next => { plugin = next; } });
+    cardSearch.set(card, () => {
+      const description = recipe ? t(recipe.description) : (plugin.source.kind === 'remote' ? t("Your connected MCP server.") : t("Your local MCP integration."));
+      return `${plugin.name} ${description}`;
+    });
     const open = button('', () => showPlugin(plugin)); open.className = 'plugin-entry';
     const title = el('div', 'plugin-card-title');
     title.append(el('h2', '', plugin.name));
     ui(open, 'aria-label', () => t("Open {0}", [plugin.name]));
     const status = () => plugin.status === 'error' ? t("Needs attention") : plugin.status === 'needs-auth' ? t("Sign in needed") : plugin.status === 'authenticating' ? t("Signing in…") : plugin.status === 'ready' && plugin.tools.length ? t("Ready") : plugin.status === 'ready' ? t("Connected · no tools") : plugin.status === 'connecting' ? t("Connecting…") : plugin.status === 'disabled' ? t("Disabled") : t("Check connection");
-    const count = plugin.tools.filter(tool => tool.enabled).length;
     const foot = el('div', 'plugin-card-foot');
     foot.append(el('span', `pill${plugin.status === 'ready' && plugin.tools.length ? ' is-live' : plugin.status === 'error' ? ' is-error' : ''}`, status));
     if (plugin.error) foot.append(el('span', 'plugin-card-error', () => t(plugin.error!)));
@@ -198,10 +247,10 @@ function renderInstalled(): void {
     actions.append(button(() => plugin.enabled ? t("Disable") : t("Enable"), async () => { await mutate(window.api.pluginsSetEnabled(plugin.id, !plugin.enabled)); }), button(() => t("Configure"), () => showConfigure(plugin)), button(() => t("Restart"), async () => { await mutate(window.api.pluginsRestart(plugin.id)); }), button(() => t("Update"), async () => { await mutate(window.api.pluginsUpdate(plugin.id)); }));
     const uninstall = button(() => t("Uninstall"), () => showUninstall(plugin)); uninstall.classList.add('plugin-destructive'); actions.append(uninstall);
     menu.append(summary, actions); card.append(open, menu);
-    list.append(card);
+    if (previous) previous.replaceWith(card); else list.append(card);
   }
-  if (snapshot.plugins.length && !list.children.length) list.append(el('p', 'plugin-no-results muted', () => t("No installed plugins match your search.")));
-  renderCatalog($('pluginsExplore'), query);
+  renderCatalog($('pluginsExplore'));
+  filterPlugins();
   const catalog = document.querySelector<HTMLElement>('#pluginDialog [data-plugin-catalog]');
   if (catalog) renderCatalog(catalog);
   // Keep an open detail view on the same plugin after a tool or status change.
@@ -217,15 +266,20 @@ function availableRecipes(): PluginCatalogEntry[] {
     ))
   ));
 }
-function renderCatalog(parent: HTMLElement, query = ''): void {
+function renderCatalog(parent: HTMLElement): void {
+  // These are the small static recipes, not the discovered tools or installed configuration.
+  const recipes = availableRecipes();
+  const key = JSON.stringify(recipes);
+  if (renderedCatalogs.get(parent) === key) return;
   parent.replaceChildren();
-  for (const recipe of availableRecipes().filter(entry => `${entry.name} ${entry.description} ${t(entry.description)}`.toLowerCase().includes(query))) {
+  for (const recipe of recipes) {
     const card = button('', () => showRecipe(recipe)); card.className = 'plugin-catalog-card';
+    cardSearch.set(card, () => `${recipe.name} ${recipe.description} ${t(recipe.description)}`);
     const text = el('span', 'plugin-card-title'); text.append(el('h3', '', recipe.name), el('p', 'muted', () => t(recipe.description)));
     card.append(art(recipe.icon), text); parent.append(card);
   }
-  if (!parent.children.length) parent.append(el('p', 'plugin-no-results muted', () => query
-    ? t("No matching plugins available to add.") : t("All catalog plugins are installed. You can also add your own MCP server.")));
+  if (!parent.children.length) parent.append(el('p', 'plugin-no-results muted', () => t("All catalog plugins are installed. You can also add your own MCP server.")));
+  renderedCatalogs.set(parent, key);
 }
 function renderPluginTools(parent: HTMLElement, plugin: PluginView): void {
     const published = plugin.tools.filter(tool => tool.published).length;
@@ -376,9 +430,9 @@ function showCustom(kind: PluginSource['kind'], path = ''): void {
 export function initPlugins(onState: (next: AppState) => void = () => {}): void {
   applyAppState = onState;
   $('pluginsAdd').addEventListener('click', showCatalog); $('pluginsRefresh').addEventListener('click', () => void refreshPlugins());
-  $('pluginsSearch').addEventListener('input', renderInstalled);
+  $('pluginsSearch').addEventListener('input', filterPlugins);
   $('pluginsSetupLink').addEventListener('click', showConnection);
   $('pluginsOpenChatGPT').addEventListener('click', async () => { await run(window.api.openLink('https://chatgpt.com/plugins')); });
   $('pluginsLegalOpen').addEventListener('click', async () => { await run(window.api.openLegalNotices()); });
-  window.api.onPluginsChanged(() => { void refreshPlugins(); }); void refreshPlugins();
+  window.api.onPluginsChanged(next => acceptSnapshot(next)); void refreshPlugins();
 }

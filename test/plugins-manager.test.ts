@@ -718,6 +718,28 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
     await manager.configure(row.id, { source: { kind: 'command', command: process.execPath, args: [entry] } });
     expect(manager.snapshot().plugins[0]!.fields).toBeUndefined();
   });
+  it('counts the combined UTF-8 discovery array exactly across empty and nonempty pages', async () => {
+    const tools = ['first', 'second'].map(name => ({ name, description: 'тест ☀', inputSchema: { type: 'object' } }));
+    const limit = Buffer.byteLength(JSON.stringify(tools));
+    vi.spyOn(exposureModule, 'PLUGIN_DISCOVERY_MAX_BYTES', 'get').mockReturnValue(limit);
+    const install = async (extra: string) => {
+      const pages = [[], [tools[0]], [], [{ ...tools[1], description: tools[1]!.description + extra }], []];
+      await fs.writeFile(entry, fixture.replace('result={tools};', `{
+        const pages=${JSON.stringify(pages)};
+        const i=Number(m.params?.cursor ?? 0);
+        result={tools:pages[i], nextCursor:i+1<pages.length?String(i+1):undefined};
+      }`));
+      return (await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } })).plugins.at(-1)!;
+    };
+    const exact = await install('');
+    expect(exact.status).toBe('ready');
+    expect(exact.tools.map(tool => tool.name)).toEqual(['first', 'second']);
+    await manager.uninstall(exact.id);
+    const over = await install('x');
+    expect(over.status).toBe('error');
+    expect(over.error).toContain('Server discovery exceeds');
+    expect(over.tools).toEqual([]);
+  });
   it('bounds endless empty discovery pages and releases lifecycle work', async () => {
     await fs.writeFile(entry, fixture.replace('result={tools}', 'result={tools:[],nextCursor:String(m.id)}'));
     const row = (await manager.install({ source: { kind: 'command', command: process.execPath, args: [entry] } })).plugins[0]!;

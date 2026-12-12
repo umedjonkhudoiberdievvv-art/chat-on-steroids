@@ -31,23 +31,26 @@ export function registerPluginIpc(
     if (error) throw new Error('Could not open the bundled Third-party Notices file.');
   });
   handle('plugins:snapshot', async () => pluginManager.snapshot());
-  handle('plugins:install', async payload => { await pluginManager.install(install.parse(payload)); return pluginManager.snapshot(); });
+  // Each mutation already returns a detached PluginSnapshot; do not project and clone it twice.
+  handle('plugins:install', async payload => pluginManager.install(install.parse(payload)));
   handle('plugins:configure', async payload => {
     const input = identity.extend({ patch }).strict().parse(payload);
-    await pluginManager.configure(input.id, input.patch); return pluginManager.snapshot();
+    return pluginManager.configure(input.id, input.patch);
   });
   for (const action of ['restart', 'update', 'uninstall', 'authenticate', 'cancelAuthentication'] as const) handle(`plugins:${action}`, async payload => {
-    await pluginManager[action](identity.strict().parse(payload).id);
-    if (action === 'restart') await rearmPluginRefresh('plugins');
+    const result = await pluginManager[action](identity.strict().parse(payload).id);
+    if (action !== 'restart') return result;
+    await rearmPluginRefresh('plugins');
+    // Restart alone does more asynchronous work, during which the catalog may change.
     return pluginManager.snapshot();
   });
   handle('plugins:enabled', async payload => {
     const input = identity.extend({ enabled: z.boolean() }).strict().parse(payload);
-    await pluginManager.setEnabled(input.id, input.enabled); return pluginManager.snapshot();
+    return pluginManager.setEnabled(input.id, input.enabled);
   });
   handle('plugins:tool', async payload => {
     const input = identity.extend({ name: z.string().min(1).max(256), enabled: z.boolean() }).strict().parse(payload);
-    await pluginManager.setToolEnabled(input.id, input.name, input.enabled); return pluginManager.snapshot();
+    return pluginManager.setToolEnabled(input.id, input.name, input.enabled);
   });
   handle('plugins:importBundle', async () => {
     const result = await dialog.showOpenDialog({ ...dialogLabel('Import MCP bundle'), properties: ['openFile'], filters: [{ name: mainText('MCP bundles'), extensions: ['mcpb'] }] });

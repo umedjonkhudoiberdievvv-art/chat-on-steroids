@@ -1,12 +1,13 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 
 const actions = vi.hoisted(() => ({ restart: vi.fn(), update: vi.fn(), uninstall: vi.fn(), authenticate: vi.fn(), cancelAuthentication: vi.fn() }));
-const settings = vi.hoisted(() => ({ install: vi.fn(), configure: vi.fn() }));
+const settings = vi.hoisted(() => ({ install: vi.fn(), configure: vi.fn(), setEnabled: vi.fn(), setToolEnabled: vi.fn() }));
+const snapshot = vi.hoisted(() => vi.fn(() => ({ plugins: [] })));
 const rearm = vi.hoisted(() => vi.fn(async () => true));
 const onChanged = vi.hoisted(() => vi.fn());
 const refreshPublication = vi.hoisted(() => vi.fn());
 vi.mock('electron', () => ({ app: {}, dialog: {}, shell: {} }));
-vi.mock('../src/main/plugins/manager.js', () => ({ pluginManager: { ...actions, ...settings, snapshot: () => ({ plugins: [] }), onChanged } }));
+vi.mock('../src/main/plugins/manager.js', () => ({ pluginManager: { ...actions, ...settings, snapshot, onChanged } }));
 vi.mock('../src/main/plugin-refresh.js', () => ({ rearmPluginRefresh: rearm }));
 vi.mock('../src/main/connection.js', () => ({ refreshPluginPublication: refreshPublication }));
 import { registerPluginIpc } from '../src/main/plugins-ipc.js';
@@ -32,7 +33,21 @@ it.each(Object.keys(actions) as (keyof typeof actions)[])('only explicit success
   if (action === 'restart') {
     expect(rearm).toHaveBeenCalledExactlyOnceWith('plugins');
     expect(rearm.mock.invocationCallOrder[0]).toBeGreaterThan(actions.restart.mock.invocationCallOrder[0]!);
-  } else expect(rearm).not.toHaveBeenCalled();
+    expect(snapshot.mock.invocationCallOrder[0]).toBeGreaterThan(rearm.mock.invocationCallOrder[0]!);
+  } else {
+    expect(rearm).not.toHaveBeenCalled();
+    expect(snapshot).not.toHaveBeenCalled();
+  }
+});
+
+it('returns the detached manager result without projecting the entire catalog again', async () => {
+  const result = { schemaRevision: 9, plugins: [], catalog: [] };
+  for (const mutation of Object.values(settings)) mutation.mockResolvedValueOnce(result);
+  expect(await handlers.get('plugins:install')!({ catalogId: 'memory' })).toBe(result);
+  expect(await handlers.get('plugins:configure')!({ id: 'one', patch: {} })).toBe(result);
+  expect(await handlers.get('plugins:enabled')!({ id: 'one', enabled: false })).toBe(result);
+  expect(await handlers.get('plugins:tool')!({ id: 'one', name: 'tool', enabled: false })).toBe(result);
+  expect(snapshot).not.toHaveBeenCalled();
 });
 
 it('does not create browser retry authority when Restart fails', async () => {

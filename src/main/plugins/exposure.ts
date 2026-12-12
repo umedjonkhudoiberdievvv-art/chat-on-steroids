@@ -74,16 +74,22 @@ export function pluginExposure(sources: readonly PluginExposureSource[]): {
 
   const tools: Tool[] = [];
   const owners = new Map<string, string>();
+  const limit = 'Not exposed because the Plugins connector has reached its tool or schema size limit.';
   let bytes = 0;
   for (const source of sources) {
     if (!source.enabled) continue;
     const disabled = new Set(source.disabledTools);
     for (const tool of source.tools) {
       if (disabled.has(tool.name) || claims.get(tool.name)!.length !== 1) continue;
+      // Unlike the byte budget, a full tool count cannot admit even a smaller subsequent schema.
+      if (tools.length >= PLUGIN_MAX_TOOLS) {
+        issue(source.id, tool.name, limit);
+        continue;
+      }
       const published = withoutWidgets(tool);
       const size = Buffer.byteLength(JSON.stringify(published));
-      if (tools.length >= PLUGIN_MAX_TOOLS || bytes + size > PLUGIN_MAX_SCHEMA_BYTES) {
-        issue(source.id, tool.name, 'Not exposed because the Plugins connector has reached its tool or schema size limit.');
+      if (bytes + size > PLUGIN_MAX_SCHEMA_BYTES) {
+        issue(source.id, tool.name, limit);
         continue;
       }
       tools.push(published);

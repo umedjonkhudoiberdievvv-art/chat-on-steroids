@@ -80,6 +80,15 @@ it('uses the same bounded publication for discovery and callable ownership', () 
   expect(result.issues.get('one')?.get(`tool_${PLUGIN_MAX_TOOLS}`)).toContain('limit');
 });
 
+it('skips an oversize declaration but still admits a later smaller schema', () => {
+  const result = pluginExposure([{
+    ...source('one', 'Many', []),
+    tools: [{ ...tool('large'), description: 'x'.repeat(PLUGIN_MAX_SCHEMA_BYTES) }, tool('fits')],
+  }]);
+  expect(result.tools.map(item => item.name)).toEqual(['fits']);
+  expect(result.issues.get('one')?.get('large')).toContain('limit');
+});
+
 // #1870: the Plugins server serves no resources, so a tool's widget template (an MCP Apps `ui://` page,
 // or ChatGPT's own output template key) would make ChatGPT read a resource that is not there, and the
 // whole connector failed to enroll (-32602). Only those references leave the published copy.

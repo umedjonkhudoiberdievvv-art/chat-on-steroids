@@ -238,16 +238,23 @@ export class PluginManager {
     return structuredClone({
       catalog: pluginCatalog,
       schemaRevision: this.revision,
-      plugins: this.records.map(({ directory: _, launch: __, disabledTools, catalog, ...row }) => ({
-        ...row,
-        license: reviewedPluginLicense({ ...row.source, version: row.version }, row.license),
-        tools: catalog.map(tool => ({
-          name: tool.name, exposedName: tool.name, description: tool.description,
-          enabled: !disabledTools.includes(tool.name),
-          published: exposure.owners.get(tool.name) === row.id,
-          ...(exposure.issues.get(row.id)?.get(tool.name) ? { exposureError: exposure.issues.get(row.id)!.get(tool.name) } : {}),
-        })),
-      })),
+      plugins: this.records.map(({ directory: _, launch: __, disabledTools, catalog, ...row }) => {
+        const disabled = new Set(disabledTools);
+        const issues = exposure.issues.get(row.id);
+        return {
+          ...row,
+          license: reviewedPluginLicense({ ...row.source, version: row.version }, row.license),
+          tools: catalog.map(tool => {
+            const exposureError = issues?.get(tool.name);
+            return {
+              name: tool.name, exposedName: tool.name, description: tool.description,
+              enabled: !disabled.has(tool.name),
+              published: exposure.owners.get(tool.name) === row.id,
+              ...(exposureError ? { exposureError } : {}),
+            };
+          }),
+        };
+      }),
     });
   }
   private validCatalog(value: unknown): Tool[] {
@@ -704,14 +711,19 @@ export class PluginManager {
     const cursors = new Set<string>();
     const deadline = Date.now() + 20000;
     let pages = 0;
+    let bytes = 2; // The outer [] of the combined JSON array.
     do {
       if (++pages > 16 || Date.now() >= deadline) throw new Error('Server discovery exceeded its page/time limit');
       // Read one protocol page so limits apply before another page is requested.
       // SDK listTools() without a cursor aggregates every page before returning.
       const page = await client.request({ method: 'tools/list', ...(cursor === undefined ? {} : { params: { cursor } }) }, { timeout: Math.max(1, Math.min(15000, deadline - Date.now())) });
-      tools.push(...page.tools);
-      if (tools.length > PLUGIN_DISCOVERY_MAX_TOOLS || Buffer.byteLength(JSON.stringify(tools)) > PLUGIN_DISCOVERY_MAX_BYTES)
+      const count = tools.length + page.tools.length;
+      // Charge each page once. Strip its brackets and add one comma between nonempty pages.
+      if (page.tools.length && count <= PLUGIN_DISCOVERY_MAX_TOOLS)
+        bytes += Buffer.byteLength(JSON.stringify(page.tools)) - 2 + (tools.length ? 1 : 0);
+      if (count > PLUGIN_DISCOVERY_MAX_TOOLS || bytes > PLUGIN_DISCOVERY_MAX_BYTES)
         throw new Error(`Server discovery exceeds ${PLUGIN_DISCOVERY_MAX_TOOLS} tools or ${PLUGIN_DISCOVERY_MAX_BYTES / 1024 / 1024} MB; configure a smaller server toolset`);
+      tools.push(...page.tools);
       cursor = page.nextCursor;
       if (cursor && cursors.has(cursor)) throw new Error('Server returned a repeated tool cursor');
       if (cursor) cursors.add(cursor);
