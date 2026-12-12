@@ -3,7 +3,7 @@ import vm from 'node:vm';
 import { JSDOM } from 'jsdom';
 import { afterEach, expect, it, vi } from 'vitest';
 
-const source = readFileSync(new URL('../extension/content.js', import.meta.url), 'utf8');
+const source = readFileSync(new URL('../extension/content.js', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 const domSource = readFileSync(new URL('../extension/chatgpt-dom.js', import.meta.url), 'utf8');
 const section = source.slice(source.indexOf('  let pluginRefreshBusy = false;'), source.indexOf('  function catalogPageReady('));
 const askSection = source.slice(source.indexOf('  async function ask(message, current = null) {'), source.indexOf('  /**\n   * Whether a worker reply'));

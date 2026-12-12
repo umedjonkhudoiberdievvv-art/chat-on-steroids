@@ -107,6 +107,18 @@ function joinKey(requestId: string): string {
   return UUID.test(requestId) ? `uuid:${requestId.slice(0, 14)}${requestId.slice(15)}`.toLowerCase() : `id:${requestId}`;
 }
 
+// Cache invalidation must use the same equivalence relation as the ownership
+// lookup. The key is never evidence by itself; keep original ids on all rows.
+export { joinKey as requestCorrelationKey };
+
+/** A historical owner need not be the current chat, but must remain in this epoch. */
+export function correlationBelongsToSession(
+  proof: Pick<RequestCorrelation, 'sessionId' | 'conversationId'>,
+  session: { id: string; chatIds: readonly string[] } | null | undefined
+): boolean {
+  return Boolean(session && session.id === proof.sessionId && session.chatIds.includes(proof.conversationId));
+}
+
 /** Wakes the waiters of one key (see joinKey). */
 function wake(key: string): void {
   const held = waiters.get(key);

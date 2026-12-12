@@ -197,6 +197,8 @@ export function initChatSearch(options: ChatSearchOptions): ChatSearch {
   };
 
   const search = async (): Promise<void> => {
+    window.clearTimeout(typingTimer);
+    typingTimer = 0;
     window.clearTimeout(recheckTimer);
     const text = query();
     const mine = ++generation;
@@ -237,16 +239,27 @@ export function initChatSearch(options: ChatSearchOptions): ChatSearch {
   ui(opener, 'title', () => `${t("Search chats")} (${primaryShortcut('K')})`);
   ui(opener, 'aria-label', () => t("Search chats"));
   if (!clear.firstChild) clear.append(icon('i-x'));
-  field.addEventListener('input', () => { clear.hidden = !field.value; later(); });
+  field.addEventListener('input', () => {
+    // Debounce the lookup, not invalidation. Neither Enter nor a late reply
+    // may select a chat or run a command for the previous query.
+    generation++;
+    window.clearTimeout(recheckTimer);
+    last = null;
+    results.replaceChildren();
+    clear.hidden = !field.value;
+    if (!query()) { void search(); return; }
+    later();
+  });
   field.addEventListener('keydown', (event) => {
     // A search field clears itself on Escape; here Escape closes the dialog, as in ChatGPT.
     if (event.key === 'Escape') { event.preventDefault(); close(); }
     else if (event.key === 'ArrowDown') {
       const first = results.querySelector<HTMLElement>('.search-result');
       if (first) { event.preventDefault(); first.focus(); }
-    } else if (event.key === 'Enter') {
+    } else if (event.key === 'Enter' && !event.isComposing) {
       const first = results.querySelector<HTMLElement>('.search-result');
       if (first) { event.preventDefault(); first.click(); }
+      else if (typingTimer) { event.preventDefault(); void search(); }
     }
   });
   clear.addEventListener('click', () => { field.value = ''; field.focus(); void search(); });
@@ -272,6 +285,7 @@ export function initChatSearch(options: ChatSearchOptions): ChatSearch {
     // search typed into it is current and must not be cancelled.
     if (dialog.open) return;
     window.clearTimeout(typingTimer);
+    typingTimer = 0;
     window.clearTimeout(recheckTimer);
     generation++;
   });
@@ -287,7 +301,7 @@ export function initChatSearch(options: ChatSearchOptions): ChatSearch {
     open,
     // Chats change many times a second while they run; a running search catches up at most every
     // few seconds instead of re-reading the busy chat on every change.
-    refresh: () => { if (dialog.open && query() && Date.now() - searchedAt > REFRESH_MS) later(); },
+    refresh: () => { if (!typingTimer && dialog.open && query() && Date.now() - searchedAt > REFRESH_MS) later(); },
     get active() { return dialog.open && Boolean(query()); }
   };
 }

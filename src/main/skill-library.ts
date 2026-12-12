@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { rawPromises as fs } from './rawfs.js';
 import { effectiveCapabilities, getConfig } from './config.js';
 import { isContained, resolvePath } from './sandbox.js';
-import { disabledManagedSkillTargets, listSkills, readSkill, readSkillTextSnapshot, skillCatalogSnapshot, skillsDirectory, type SkillDocument } from './skills.js';
+import { disabledManagedSkillTargets, listSkills, readSkill, readSkillTextSnapshot, refreshSkillRoutingCatalog, skillCatalogSnapshot, skillsDirectory, type SkillDocument } from './skills.js';
 import { approvedManagedSkillLink, sameSkillLink } from './skill-links.js';
 import { parseCodexPluginManifest, parseSkillConfiguration, parseSkillFrontmatter, parseSkillInterface, type SkillConfiguration } from './skill-metadata.js';
 import { listInstalledCodexPlugins } from './codex-plugin-runtime.js';
@@ -247,7 +247,7 @@ async function routingRules(scope: SkillLibraryScope): Promise<{
   return { valid: true, rules, includeInstructions, ...(maxContextTokens === undefined ? {} : { maxContextTokens }) };
 }
 
-/** Lightweight managed metadata for automatic routing; never scans or reads SKILL.md bodies. */
+/** Revalidate the managed catalog before new routing; unchanged bodies stay unread. */
 export async function managedSkillRoutingMetadata(scope: SkillLibraryScope = {}): Promise<SkillRoutingMetadata[]> {
   const root = skillsDirectory();
   if (!root) return [];
@@ -259,7 +259,7 @@ export async function managedSkillRoutingMetadata(scope: SkillLibraryScope = {})
     return value;
   };
   const result: SkillRoutingMetadata[] = [];
-  for (const summary of skillCatalogSnapshot()) {
+  for (const summary of await refreshSkillRoutingCatalog()) {
     const directory = path.join(root, summary.id), file = path.join(directory, 'SKILL.md');
     if (!enabled(summary.name, file)) continue;
     const errors: string[] = [];

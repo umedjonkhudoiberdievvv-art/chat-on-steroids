@@ -2,7 +2,7 @@ import { routeSkillMetadata, type RoutedSkillSelection } from '../shared/skill-r
 import { managedSkillRoutingMetadata, type SkillLibraryScope } from './skill-library.js';
 import { logInfo } from './logger.js';
 
-/** Automatic first slice: route only managed/imported Skills whose metadata is already cached. */
+/** Route only managed/imported Skills using identity-validated catalog metadata. */
 export async function autoSelectManagedSkills(authored: string, scope: SkillLibraryScope = {}): Promise<RoutedSkillSelection[]> {
   const selected = routeSkillMetadata(authored, await managedSkillRoutingMetadata(scope));
   logInfo(selected.length

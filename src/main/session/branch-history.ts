@@ -47,11 +47,24 @@ export async function seedBranchHistory(sessionId: string, conversationId: strin
   // the answer first while a later page scan can record steps after it (measured live).
   const kept = [...latest.entries()].filter(([key]) => first.get(key)! < nextQuestion);
   const questions = kept.filter(([key]) => key.startsWith('user_message\u0000')).map(([key]) => first.get(key)!).sort((a, b) => a - b);
-  const exchange = (at: number) => questions.filter(question => question <= at).length;
+  // Upper bound includes every question at a tied position. Compute it once per row,
+  // not by filtering the entire question list twice in every sort comparison.
+  const exchange = (at: number): number => {
+    let lo = 0, hi = questions.length;
+    while (lo < hi) {
+      const mid = lo + Math.floor((hi - lo) / 2);
+      if (questions[mid]! <= at) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  };
   const rank = (event: Copied) => event.kind === 'user_message' ? 0
     : event.kind === 'assistant_message' && (event.final || event.state === 'final') ? 2 : 1;
-  const ordered = kept.map(([key, event]) => ({ event, at: first.get(key)! }))
-    .sort((a, b) => exchange(a.at) - exchange(b.at) || rank(a.event) - rank(b.event) || a.at - b.at)
+  const ordered = kept.map(([key, event]) => {
+    const at = first.get(key)!;
+    return { event, at, exchange: exchange(at) };
+  })
+    .sort((a, b) => a.exchange - b.exchange || rank(a.event) - rank(b.event) || a.at - b.at)
     .map(({ event }) => event);
   let copied = 0;
   for (const event of ordered) {

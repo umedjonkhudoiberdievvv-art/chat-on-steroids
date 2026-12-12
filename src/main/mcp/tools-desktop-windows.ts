@@ -11,6 +11,12 @@ import { requestCorrelation } from '../session/correlation.js';
 import { fail, type SurfaceRegistrar, type ToolContent, type ToolResult } from './kernel.js';
 import { WINDOWS_COMPUTER_READ_METHODS, WINDOWS_COMPUTER_STATE_INPUT_METHODS } from '../../shared/windows-computer.js';
 import { toolDeclaration } from './tool-declarations.js';
+import { classifyOutcome, verdictFields } from '../computer/verify-ladder.js';
+import { activationPostcondition, closePostcondition, postconditionForEffect, type PostConditionResult } from '../computer/postconditions.js';
+import { route } from '../computer/computer-use-router.js';
+import { analyzeErrors } from '../skill-learning.js';
+import { ResourceLockManager } from '../resource-locks.js';
+import { createCircuitBreaker, canExecute, recordFailure, recordSuccess, retryToolCall, type CircuitBreaker } from '../mcp-reliability.js';
 
 const READ_METHODS = new Set<string>(WINDOWS_COMPUTER_READ_METHODS);
 const STATE_INPUT_METHODS = new Set<string>(WINDOWS_COMPUTER_STATE_INPUT_METHODS);
@@ -22,6 +28,24 @@ const MAX_RESPONSE_BYTES = 8 * 1024 * 1024 - 64 * 1024;
 // No images or userData are persisted.
 const contexts = new Map<string, WindowsComputerApi>();
 const MAX_CONTEXTS = 32;
+// Per-method circuit breakers and per-window input locks (shared mutable resource only).
+const breakers = new Map<string, CircuitBreaker>();
+const locks = new ResourceLockManager();
+let windowLeaseSequence = 0;
+
+/** Settle against the current breaker, never a snapshot held across an await. */
+function settleNativeCall(method: string, probe: boolean, token: number, success: boolean): void {
+  const current = breakers.get(method);
+  if (!current || current.probeToken !== token) return;
+  if (probe ? current.state !== 'half_open' : current.state !== 'closed') return;
+  breakers.set(method, success ? recordSuccess(current) : recordFailure(current));
+}
+
+/** The native helper retires a broken transport before rejecting these calls.
+ * Only observation may be retried; never replay mouse, keyboard or app launch. */
+function isRetiredHelperFailure(error: unknown): boolean {
+  return error instanceof ComputerError && /^(?:The desktop helper returned (?:malformed JSON|a malformed protocol response)\.|Desktop helper (?:failed|process error):|Could not send a desktop helper request:)/.test(error.message);
+}
 
 function apiForCaller(method: string): WindowsComputerApi {
   const call = currentCall();
@@ -81,7 +105,7 @@ const DESCRIPTIONS: Record<string, string> = {
   activate_window: 'Activate an exact returned window. Input methods already activate their target automatically. This consumes prior observation indexes and coordinates; get_window_state again before using them.'
 };
 
-function desktopResult(method: string, value: unknown): ToolResult {
+function desktopResult(method: string, value: unknown, post?: PostConditionResult): ToolResult {
   const content: ToolContent[] = [];
   let metadata = value;
   if (method === 'get_window_state' && value && typeof value === 'object' && 'screenshots' in value) {
@@ -96,9 +120,21 @@ function desktopResult(method: string, value: unknown): ToolResult {
   // Pixels have one transport owner: native MCP image blocks. Returning the same
   // data URLs in value made text(state) overflow code mode's text budget and
   // discarded an otherwise successful observation, including its emitted images.
+  // Input actions carry a structured verdict (Hermes verify→escalate vocabulary) so the
+  // caller can tell "confirmed" from "delivered but unverified" instead of assuming success.
+  // `post` is an independent read-back postcondition computed by the registrar for the
+  // methods with a well-defined expected end state (activate_window, Alt+F4 close);
+  // when it proves success it upgrades the effect to confirmed, because the result
+  // really was read back. Otherwise the driver's own effect verdict stands, mapped
+  // through postconditionForEffect (suspected_noop/unverifiable → unknown, never success).
+  const rawVerdict = READ_METHODS.has(method) ? null : classifyOutcome(value);
+  const verdict = rawVerdict && post?.kind === 'success' && rawVerdict.effect !== 'confirmed'
+    ? { ...rawVerdict, effect: 'confirmed' as const, verified: true }
+    : rawVerdict;
+  const outcome = verdict ? (post ?? postconditionForEffect(verdict.effect)) : null;
   const normalized = metadata ?? null;
-  content.unshift({ type: 'text', text: metadata === undefined ? `${method}: input accepted; observe to verify the result.` : JSON.stringify(metadata) });
-  const result: ToolResult = { content, structuredContent: { value: normalized } };
+  content.unshift({ type: 'text', text: metadata === undefined ? `${method}: input accepted; observe to verify the result.${verdict ? ` effect=${verdict.effect}` : ''}` : JSON.stringify(metadata) });
+  const result: ToolResult = { content, structuredContent: { value: normalized, ...(verdict ? verdictFields(verdict) : {}), ...(outcome ? { outcome: outcome.kind, postcondition: outcome.summary } : {}) } };
   if (Buffer.byteLength(JSON.stringify(result), 'utf8') > MAX_RESPONSE_BYTES) {
     throw new ComputerError('DESKTOP_RESULT_TOO_LARGE: this observation exceeds the combined image/metadata limit. Reobserve without text or screenshot.');
   }
@@ -112,6 +148,58 @@ async function refuseBrowserChord(key: string, window: { id: number }): Promise<
   const target = (await getWindowState({ window: window.id, includeScreenshot: false, includeUi: false })).window;
   if (!isBrowserProcess(target.process)) return null;
   return `BROWSER_TAB_CHORD: ${chord} manages browser tabs/windows or history in ${JSON.stringify(target.title)} (${target.process}). No keys were sent. Use browser_tabs list to choose an exact tab; browser_snapshot reads it directly. Use browser_tabs new for a requested test page, or attach then browser_navigate for an existing eligible tab. These operations run in the background without changing the user's selected tab.`;
+}
+
+/**
+ * Independent read-back postconditions for the two input methods whose expected
+ * end state is well-defined without an element observation:
+ *   - activate_window → the window is foreground afterwards (stateChangedTo,
+ *     idempotent-safe), checked against the state read before activating.
+ *   - press_key Alt+F4 → the window is gone afterwards (processGone on the
+ *     WINDOW — a gone window does not prove the process exited). Still present
+ *     is 'unknown', not failure: a save dialog may be pending.
+ * Read-backs are verification only: they never re-dispatch input, and any
+ * read failure degrades to 'unknown' (or no postcondition) instead of turning
+ * an accepted action into an error. Other input methods keep the driver's
+ * unverifiable → unknown verdict; inventing an expected state for them would
+ * manufacture false confirmations.
+ */
+function isAltF4Chord(key: unknown): boolean {
+  try {
+    const tokens = parseWindowsKeyChord(String(key)).map(token => token.toLowerCase());
+    return tokens.length === 2 && tokens.includes('alt') && tokens.includes('f4');
+  } catch { return false; }
+}
+
+/** Pre-action window state for activate_window; undefined when unreadable. */
+async function captureWindowState(windowId: number): Promise<unknown> {
+  try {
+    return (await getWindowState({ window: windowId, includeScreenshot: false, includeUi: false })).window?.state;
+  } catch { return undefined; }
+}
+
+/** Post-action read-back; runs while the per-window input lock is still held. */
+async function readBackPostcondition(method: string, windowId: number | undefined, beforeState: unknown, closeChord: boolean): Promise<PostConditionResult | undefined> {
+  if (windowId === undefined) return undefined;
+  const label = `window ${windowId}`;
+  if (method === 'activate_window') {
+    try {
+      const after = (await getWindowState({ window: windowId, includeScreenshot: false, includeUi: false })).window;
+      return activationPostcondition(beforeState, { exists: true, state: after?.state }, label);
+    } catch {
+      return activationPostcondition(beforeState, { exists: false }, label);
+    }
+  }
+  if (method === 'press_key' && closeChord) {
+    try {
+      await getWindowState({ window: windowId, includeScreenshot: false, includeUi: false });
+      return closePostcondition(false, label);
+    } catch (error) {
+      const gone = /WINDOW_NOT_FOUND|STALE_WINDOW/.test(error instanceof Error ? error.message : '');
+      return closePostcondition(gone ? true : null, label);
+    }
+  }
+  return undefined;
 }
 
 /** Describe a usable next observation without dispatching another action. */
@@ -154,7 +242,13 @@ function nativeFailure(error: unknown): ToolResult | null {
       return null;
   }
   const detail = { code, message: error.message, recovery, completed_count: error.completedCount ?? null,
-    failed_index: error.failedIndex ?? null, completed_routes: error.completedRoutes ?? null };
+    failed_index: error.failedIndex ?? null, completed_routes: error.completedRoutes ?? null,
+    // This is recovery guidance, not authorization to dispatch a second action.
+    // Only the native desktop surface is registered here; its helper owns any
+    // verified alternate native dispatch inside a single action transaction.
+    route: { ...route({ hasRef: /_REF|_UI_/.test(code), risk: 0.3, availableMethods: ['cos_desktop'] }),
+      reason: 'Use a fresh native desktop observation to resolve the failure; no alternative mutation is authorized.' },
+    error_analysis: analyzeErrors([`${code}: ${error.message.split('\n')[0] ?? ''}`]) };
   return { ...fail(`${error.message}\nNext step: ${recovery}\nDo not repeat completed input. Inspect the current result before deciding which action is still needed.`),
     structuredContent: { error: detail } };
 }
@@ -190,19 +284,55 @@ export function registerWindowsDesktopTools(reg: SurfaceRegistrar): void {
         const refusal = await askBeforeDesktopStep(step.words, step.app);
         if (refusal) return fail(refusal);
       }
-      const api = apiForCaller(method);
-      const invoke = api[method] as (args: unknown) => Promise<unknown>;
-      let value: unknown;
-      try { value = await invoke(input); }
-      catch (error) {
-        const failure = nativeFailure(error);
-        if (failure) return failure;
-        throw error;
+      // Only a genuinely shared mutable resource (a window receiving input) is locked;
+      // each invocation owns a distinct lease, even when it shares a session.
+      const windowId = (input as { window?: { id?: number } }).window?.id;
+      const lockKey = !read && windowId ? `window:${windowId}` : null;
+      const lease = lockKey ? `native-call:${++windowLeaseSequence}` : '';
+      let held = false;
+      try {
+        const api = apiForCaller(method);
+        const invoke = api[method] as (args: unknown) => Promise<unknown>;
+        if (lockKey) {
+          held = locks.acquire(lockKey, lease);
+          if (!held) return fail(`WINDOW_BUSY: another call is driving window ${windowId}. Wait for it to finish; do not interleave input on one window.`);
+        }
+        // Acquire the resource before claiming a half-open probe: a busy window
+        // cannot consume the probe lease without actually invoking the driver.
+        let breaker = breakers.get(method);
+        if (!breaker) { breaker = createCircuitBreaker(); breakers.set(method, breaker); }
+        if (!canExecute(breaker)) {
+          return fail(`CIRCUIT_OPEN: ${method} failed repeatedly and is paused briefly. Inspect list_windows and get_window_state, then retry after the reset window.`);
+        }
+        const probe = breaker.state === 'half_open';
+        const token = breaker.probeToken;
+        let value: unknown;
+        let post: PostConditionResult | undefined;
+        try {
+          // Verify-before-retry contract: capture the pre-state, dispatch input ONCE,
+          // then read the actual end state back (lock still held). Only observations
+          // may recover once from a retired helper transport.
+          const closeChord = method === 'press_key' && isAltF4Chord((input as { key?: unknown }).key);
+          const beforeState = method === 'activate_window' && windowId !== undefined ? await captureWindowState(windowId) : undefined;
+          value = read ? await retryToolCall(() => invoke(input), {
+            idempotent: true, maxAttempts: 2, baseDelayMs: 50, maxDelayMs: 50,
+            shouldRetry: isRetiredHelperFailure,
+            classify: () => ({ kind: 'unknown', retryable: true, mayHaveTakenEffect: true })
+          }) : await invoke(input);
+          post = await readBackPostcondition(method, windowId, beforeState, closeChord).catch(() => undefined);
+        } catch (error) {
+          settleNativeCall(method, probe, token, false);
+          const failure = nativeFailure(error);
+          if (failure) return failure;
+          throw error;
+        }
+        settleNativeCall(method, probe, token, true);
+        if (Array.isArray(value)) noteCount(value.length);
+        return desktopResult(method, value, post);
       } finally {
+        if (lockKey && held) locks.release(lockKey, lease);
         if (step) desktopStepEnded();
       }
-      if (Array.isArray(value)) noteCount(value.length);
-      return desktopResult(method, value);
     }));
   }
 

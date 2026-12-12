@@ -22,6 +22,16 @@ function fixture() {
 }
 
 describe('Windows Window2 interface', () => {
+  it('publishes confirmed semantic failover only from native readback evidence', async () => {
+    const { api, backend } = fixture();
+    await api.get_window_state({ window, include_text: true, include_screenshot: false });
+    vi.mocked(backend.act).mockResolvedValueOnce({ cursor: null, clipboard: [], completedCount: 1, routes: ['win32'],
+      semanticEvidence: [{ index: 0, attempted: ['uia', 'win32'], failed: 'uia', used: 'win32', verified: true, partial: false }] });
+    expect(await api.click({ window, element_index: 0 })).toMatchObject({ effect: 'confirmed', verified: true, path: 'win32', failover: { attempted: ['uia', 'win32'], failed: 'uia', used: 'win32' } });
+    await api.get_window_state({ window, include_text: true, include_screenshot: false });
+    vi.mocked(backend.act).mockResolvedValueOnce({ cursor: null, clipboard: [], completedCount: 1, routes: ['win32'] });
+    expect(await api.click({ window, element_index: 0 })).toBeUndefined();
+  });
   it('exposes exactly the thirteen methods and defaults to image-only state', async () => {
     const { api, backend } = fixture();
     expect(WINDOWS_API_METHODS).toHaveLength(13);

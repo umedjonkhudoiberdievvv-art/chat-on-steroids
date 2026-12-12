@@ -346,6 +346,10 @@ const api = {
   listSessions: (options?: { cursor?: SessionListCursor; limit?: number; projectId?: string }) =>
     call<SessionList>('sessions:list', options ?? {}),
   listProjects: () => call<LocalProject[]>('projects:list'),
+  projectMemory: (request: { projectId: string } & (
+    { action: 'recall'; query: string } | { action: 'remember'; text: string } | { action: 'forget'; id: string } |
+    { action: 'edit'; id: string; previous: string; text: string } | { action: 'share'; id: string; previous: string; enabled: boolean }
+  )) => call<Array<{ id: string; text: string; createdAt: number; shared?: true }>>('projects:memory', request),
   // `chatgpt: 'later'`: the person picks a new or an existing ChatGPT Project next (#1756).
   addProject: (options?: { chatgpt?: 'later' }) => call<LocalProject | null>('projects:add', options ?? {}),
   addRemoteProject: (address: string, folder: string, options?: { chatgpt?: 'later' }) => call<LocalProject>('projects:addRemote', { address, folder, ...(options ?? {}) }),

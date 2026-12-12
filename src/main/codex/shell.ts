@@ -290,6 +290,34 @@ export function defaultUserShell(): DetectedShell {
   return shell;
 }
 
+/** The local exec_command picker. A cached PATH preference is not proof of trust. */
+export function getCommandShell(shellPath: string | undefined, cwd: string, trustedSystemOnly: boolean): DetectedShell | null {
+  if (shellPath !== undefined) return getShellByModelProvidedPath(shellPath, cwd, trustedSystemOnly);
+  const current = defaultUserShell();
+  if (!trustedSystemOnly) return current;
+
+  const windows = process.platform === 'win32';
+  // Keep aliases outside system roots out even if a link resolves into one.
+  const inRoot = trustedSystemRoots().some(root => {
+    const relative = nodePath.relative(root, current.shellPath);
+    return !relative.startsWith(`..${nodePath.sep}`) && relative !== '..' && !nodePath.isAbsolute(relative);
+  });
+  if (inRoot && (!windows || /^(?:pwsh|powershell)\.exe$/i.test(nodePath.basename(current.shellPath))) &&
+      fileExists(current.shellPath) && isTrustedSystemShell(current.shellPath)) return current;
+
+  // Only fixed system locations; never feed a fallback through PATH or $SHELL.
+  const candidates = windows
+    ? [nodePath.join(process.env['SystemRoot'] || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')]
+    : process.platform === 'darwin' ? [...ZSH_FALLBACK_PATHS, ...BASH_FALLBACK_PATHS, ...SH_FALLBACK_PATHS]
+      : [...BASH_FALLBACK_PATHS, ...ZSH_FALLBACK_PATHS, ...SH_FALLBACK_PATHS];
+  for (const candidate of candidates) {
+    if (!nodePath.isAbsolute(candidate)) continue;
+    const shell = getShellByModelProvidedPath(candidate, cwd, true);
+    if (shell) return shell;
+  }
+  return null;
+}
+
 /** Restore an app-owned POSIX search directory after login-profile evaluation. */
 export function withPosixPathPrefix(command: string, shellType: ShellType, directory: string | null): string {
   if (!directory || !['zsh', 'bash', 'sh'].includes(shellType)) return command;

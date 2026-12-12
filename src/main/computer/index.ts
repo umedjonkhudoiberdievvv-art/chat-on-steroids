@@ -55,7 +55,7 @@ function publishMacOSDesktopAccess(status: MacOSDesktopAccessStatus): void {
   for (const listener of macOSDesktopAccessListeners) listener(status);
 }
 
-export type ActionRoute = 'uia' | 'sendinput' | 'focus' | 'shell' | 'local';
+export type ActionRoute = 'uia' | 'win32' | 'sendinput' | 'focus' | 'shell' | 'local';
 
 export class ComputerError extends Error {
   readonly completedCount: number | null;
@@ -158,6 +158,8 @@ export interface ActionResult {
   clipboard: string[];
   completedCount: number;
   routes: ActionRoute[];
+  /** Native helper readback, keyed by the original action index. No input payloads. */
+  semanticEvidence?: Array<{ index: number; attempted: Array<'uia' | 'win32'>; failed: 'uia' | null; used: 'uia' | 'win32'; verified: true; partial: boolean }>;
 }
 
 export type VerificationSpec =
@@ -615,7 +617,7 @@ function completedHelperRoutes(reply: Record<string, any>, completed: number): A
     return undefined;
   }
   const routes = raw.map(String);
-  if (!routes.every((route) => route === 'uia' || route === 'sendinput' || route === 'focus' || route === 'shell')) return undefined;
+  if (!routes.every((route) => route === 'uia' || route === 'win32' || route === 'sendinput' || route === 'focus' || route === 'shell')) return undefined;
   return routes as ActionRoute[];
 }
 
@@ -1780,6 +1782,7 @@ async function actLocked(
   // lock in between, which a second call from the tool layer would have done.
   const clipboard: string[] = [];
   const routes: ActionResult['routes'] = [];
+  const semanticEvidence: NonNullable<ActionResult['semanticEvidence']> = [];
   let completedCount = 0;
   // Validation above is synchronous; pin its helper through every queued native segment,
   // including a segment reached after a local wait or clipboard operation.
@@ -1822,9 +1825,17 @@ async function actLocked(
       }, expected);
       helperUsed = true;
       const helperRoutes = Array.isArray(reply['routes']) ? reply['routes'].map(String) : [];
+      const nativeEvidence = Array.isArray(reply['failovers']) && reply['failovers'].length === sending.length ? reply['failovers'] : [];
       for (let index = 0; index < sending.length; index++) {
         const route = helperRoutes[index];
-        routes.push(route === 'uia' || route === 'focus' || route === 'shell' ? route : 'sendinput');
+        routes.push(route === 'uia' || route === 'win32' || route === 'focus' || route === 'shell' ? route : 'sendinput');
+        const evidence = nativeEvidence[index];
+        if ((route === 'uia' || route === 'win32') && evidence?.verified === true && evidence.used === route &&
+            Array.isArray(evidence.attempted) && evidence.attempted.length > 0 && evidence.attempted.length <= 2 &&
+            evidence.attempted.every((item: unknown) => item === 'uia' || item === 'win32') && evidence.attempted.includes(route) &&
+            (evidence.failed === null || evidence.failed === 'uia')) {
+          semanticEvidence.push({ index: sendingIndices[index]!, attempted: [...evidence.attempted], failed: evidence.failed, used: route, verified: true, partial: evidence.partial === true });
+        }
       }
       completedCount += sending.length;
     } catch (err) {
@@ -1939,7 +1950,7 @@ async function actLocked(
     reply = await runHelper({ op: 'cursor' });
   }
 
-  if (reply === null) return { cursor: null, clipboard, completedCount, routes };
+  if (reply === null) return { cursor: null, clipboard, completedCount, routes, ...(semanticEvidence.length ? { semanticEvidence } : {}) };
 
   const raw = reply['cursor'] as { x?: unknown; y?: unknown } | undefined;
   const sx = Number(raw?.x);
@@ -1963,7 +1974,8 @@ async function actLocked(
     },
     clipboard,
     completedCount,
-    routes
+    routes,
+    ...(semanticEvidence.length ? { semanticEvidence } : {})
   };
 }
 

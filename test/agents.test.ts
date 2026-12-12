@@ -34,7 +34,10 @@ const {
   archiveWorkerAssignments,
   PRIME_ID,
   acknowledgeOffers,
+  acknowledgeOffersForCaller,
   acknowledgeOffersForConversation,
+  agentForCaller,
+  agentForFinishCaller,
   bindConversation,
   closableWorkerConversations,
   clearAgent,
@@ -50,6 +53,7 @@ const {
   finishWorkerConversation,
   identify,
   offerMessages,
+  offerMessagesForCaller,
   offerMessagesForConversation,
   onSpawnRequest,
   onSwarmEnd,
@@ -118,7 +122,8 @@ const {
   reviewerFor,
   workerPrimeOwner,
   workerConversationGone,
-  workerRevivalClaimed
+  workerRevivalClaimed,
+  workerRevivalDeliveredSince
 } = await import('../src/main/agents.js');
 const { startMcpServer } = await import('../src/main/mcp/server.js');
 const { runningToolCalls } = await import('../src/main/mcp/call-context.js');
@@ -311,6 +316,230 @@ describe('exact worker prime provenance', () => {
     } finally {
       await setEnabled(true);
     }
+  });
+});
+
+/**
+ * D8: a worker's next call can arrive before the page has reported that request id, so the
+ * only identity it carries is the provider-session principal. The principal is page-proven
+ * (key -> conversation), and the run may already have parked while the call waited for proof.
+ */
+describe('worker call attribution through its proven provider session', () => {
+  const KEY = 'ab'.repeat(32);
+  const WORKER_CHAT = 'c-worker-keyed';
+
+  async function parkWorkerWithProvenKey(): Promise<void> {
+    const correlation = await import('../src/main/session/correlation.js');
+    correlation.resetCorrelationRegistryForTests();
+    startSwarm(1);
+    startWorker('worker-1', WORKER_CHAT);
+    // An earlier request of this same worker chat proved which conversation the key is.
+    await correlation.observeProviderSessionRequest('worker-earlier-request', KEY);
+    correlation.observeRequestCorrelation({
+      requestId: 'worker-earlier-request', conversationId: WORKER_CHAT,
+      sessionId: '2026-12-12-keyed001', messageId: 'worker-earlier-message', tool: 'agents', observedAt: Date.now()
+    });
+    expect(sleepWorker('worker-1', 'its turn settled')?.info.state).toBe('sleeping');
+    expect(releaseQuiescentRun()).toBe(true);
+  }
+
+  it('answers a finish from a parked worker whose request carries only the provider session', async () => {
+    await parkWorkerWithProvenKey();
+    expect(() => stageFinishAgent({ providerSessionKey: KEY }, 'done')).not.toThrow();
+  });
+
+  it('accepts a message from a parked worker whose request carries only the provider session', async () => {
+    await parkWorkerWithProvenKey();
+    expect(sendMessage({ providerSessionKey: KEY }, PRIME_ID, 'found it').to).toBe(PRIME_ID);
+  });
+
+  /** Proves one more key -> conversation mapping in the correlation registry (no reset). */
+  async function proveProviderKey(key: string, conversationId: string, sessionId: string, requestId: string): Promise<void> {
+    const correlation = await import('../src/main/session/correlation.js');
+    await correlation.observeProviderSessionRequest(requestId, key);
+    correlation.observeRequestCorrelation({
+      requestId, conversationId, sessionId, messageId: `${requestId}-message`, tool: 'agents', observedAt: Date.now()
+    });
+  }
+
+  async function resetCorrelation(): Promise<void> {
+    (await import('../src/main/session/correlation.js')).resetCorrelationRegistryForTests();
+  }
+
+  it('D8 regression: status, identify and agentForCaller resolve an active worker by provider session only', async () => {
+    await resetCorrelation();
+    const { spawned } = startSwarm(1);
+    startWorker('worker-1', WORKER_CHAT);
+    await proveProviderKey(KEY, WORKER_CHAT, '2026-12-12-keyed002', 'worker-active-request');
+    const status = statusForCaller({ providerSessionKey: KEY });
+    expect(status.self?.id).toBe('worker-1');
+    expect(status.runId).toBe((spawned[0] as unknown as { runId: string }).runId);
+    expect(status.state.agents.map(agent => agent.id)).toEqual([PRIME_ID, 'worker-1']);
+    expect(identify({ providerSessionKey: KEY }).id).toBe('worker-1');
+    expect(agentForCaller({ providerSessionKey: KEY })).toBe('worker-1');
+  });
+
+  it('D8 regression: a provider-only finish sleeps the worker once and its retry queues no second report', async () => {
+    await resetCorrelation();
+    startSwarm(1);
+    startWorker('worker-1', WORKER_CHAT);
+    await proveProviderKey(KEY, WORKER_CHAT, '2026-12-12-keyed003', 'worker-finish-request');
+    const caller = { providerSessionKey: KEY };
+    expect(finishAgent(caller, 'all done').info.state).toBe('sleeping');
+    const primePending = () => swarmState().agents.find(agent => agent.id === PRIME_ID)?.pending;
+    expect(primePending()).toBe(1);
+    // The lost-result retry the connector regularly produces must be a no-op repeat.
+    expect(finishAgent(caller, 'all done again').repeat).toBe(true);
+    expect(primePending()).toBe(1);
+  });
+
+  it('D8 regression: a parked worker is itself, not the prime, for identify and finish-caller attribution', async () => {
+    await parkWorkerWithProvenKey();
+    const caller = { providerSessionKey: KEY };
+    expect(identify(caller).id).toBe('worker-1');
+    expect(agentForFinishCaller(caller)).toBe('worker-1');
+    expect(statusForCaller(caller)).toMatchObject({ self: { id: 'worker-1' }, runId: null });
+    expect(statusForCaller(caller).state.retainedHistory).toBe(true);
+    // Its finish retry after parking changes nothing: no second report reaches the prime.
+    const primePendingBefore = swarmStateForCaller(prime).agents.find(agent => agent.id === PRIME_ID)?.pending;
+    expect(stageFinishAgent(caller, 'done again').repeat).toBe(true);
+    expect(swarmStateForCaller(prime).agents.find(agent => agent.id === PRIME_ID)?.pending).toBe(primePendingBefore);
+  });
+
+  it('D8 regression: a ceiling-finished worker still resolves for its own finish retry by provider session only', async () => {
+    await resetCorrelation();
+    startSwarm(1);
+    startWorker('worker-1', WORKER_CHAT);
+    await proveProviderKey(KEY, WORKER_CHAT, '2026-12-12-keyed004', 'worker-ceiling-request');
+    const caller = { providerSessionKey: KEY };
+    fillContext(WORKER_CHAT);
+    expect(finishAgent(caller, 'finished at the ceiling').info.state).toBe('finished');
+    expect(agentForFinishCaller(caller)).toBe('worker-1');
+    expect(finishAgent(caller, 'finished at the ceiling').repeat).toBe(true);
+    expect(swarmState().agents.find(agent => agent.id === PRIME_ID)?.pending).toBe(1);
+  });
+
+  it('D8 regression: the prime by provider session only extends its own run and wakes its sleeping worker', async () => {
+    await resetCorrelation();
+    const primeKey = 'cd'.repeat(32);
+    startSwarm(1);
+    startWorker('worker-1', WORKER_CHAT);
+    await proveProviderKey(primeKey, PRIME_CHAT, '2026-12-12-keyed005', 'prime-keyed-request');
+    const primeCaller = { providerSessionKey: primeKey };
+    expect(statusForCaller(primeCaller).self?.id).toBe(PRIME_ID);
+    const extended = spawn({ caller: primeCaller, workers: [{ task: 'second slice' }] });
+    expect(extended.becamePrime).toBe(false);
+    expect(extended.created.map(agent => agent.id)).toEqual(['worker-2']);
+    expect(swarmState(extended.runId).agents.map(agent => agent.id)).toEqual([PRIME_ID, 'worker-1', 'worker-2']);
+    // A sleeping worker woken by the provider-only prime takes a slot and gets exactly one copy.
+    finishAgent({ conversationId: WORKER_CHAT }, 'first slice done');
+    sendMessage(primeCaller, 'worker-1', 'one more slice');
+    const worker = swarmState().agents.find(agent => agent.id === 'worker-1');
+    expect(worker?.state).toBe('waking');
+    expect(worker?.pending).toBe(1);
+  });
+
+  it('D8 regression: a dormant prime reached by provider session only reactivates its retained history', async () => {
+    await resetCorrelation();
+    const primeKey = 'ef'.repeat(32);
+    const first = startSwarm(1);
+    startWorker('worker-1', WORKER_CHAT);
+    finishAgent({ conversationId: WORKER_CHAT }, 'first slice done');
+    expect(releaseQuiescentRun()).toBe(true);
+    await proveProviderKey(primeKey, PRIME_CHAT, '2026-12-12-keyed006', 'prime-dormant-request');
+    const resumed = spawn({ caller: { providerSessionKey: primeKey }, workers: [{ task: 'next slice' }] });
+    expect(resumed.runId).not.toBe((first.spawned[0] as unknown as { runId: string }).runId);
+    // The sleeping worker-1 is retained for reuse, not replaced or duplicated.
+    expect(swarmState(resumed.runId).agents.map(agent => [agent.id, agent.state])).toContainEqual(['worker-1', 'sleeping']);
+    expect(resumed.created.map(agent => agent.id)).toEqual(['worker-2']);
+  });
+
+  it('D8 regression: a worker reached by provider session only cannot spawn, active or dormant', async () => {
+    await resetCorrelation();
+    startSwarm(1);
+    startWorker('worker-1', WORKER_CHAT);
+    await proveProviderKey(KEY, WORKER_CHAT, '2026-12-12-keyed007', 'worker-spawn-request');
+    expect(() => spawn({ caller: { providerSessionKey: KEY }, workers: [{ task: 'nested' }] })).toThrow();
+    expect(swarmState().agents.map(agent => agent.id)).toEqual([PRIME_ID, 'worker-1']);
+    finishAgent({ conversationId: WORKER_CHAT }, 'done');
+    expect(releaseQuiescentRun()).toBe(true);
+    expect(() => spawn({ caller: { providerSessionKey: KEY }, workers: [{ task: 'nested' }] })).toThrow();
+    // The refusal happens before reactivation: the family is still parked history.
+    expect(swarmRunning()).toBe(false);
+    expect(statusForCaller(prime).state.retainedHistory).toBe(true);
+  });
+
+  it('D8 regression: inbox offered by provider session survives a lost result and acknowledges exactly once', async () => {
+    await resetCorrelation();
+    startSwarm(1);
+    startWorker('worker-1', WORKER_CHAT);
+    await proveProviderKey(KEY, WORKER_CHAT, '2026-12-12-keyed008', 'worker-inbox-request');
+    sendMessage(prime, 'worker-1', 'read this first');
+    const caller = { providerSessionKey: KEY };
+    const firstOffer = offerMessagesForCaller(caller);
+    expect(firstOffer?.agentId).toBe('worker-1');
+    expect(firstOffer?.messages.map(message => message.text)).toEqual(['read this first']);
+    // The result was lost in transit: the same row is offered again, not dropped.
+    const retryOffer = offerMessagesForCaller(caller);
+    expect(retryOffer?.messages.map(message => message.id)).toEqual(firstOffer!.messages.map(message => message.id));
+    // The worker's next authenticated call acknowledges that offered slice once.
+    const acked = acknowledgeOffersForCaller(caller, false, Date.now() + 1_000);
+    expect(acked?.messages.map(message => message.text)).toEqual(['read this first']);
+    expect(offerMessagesForCaller(caller)?.messages).toEqual([]);
+    expect(swarmState().agents.find(agent => agent.id === 'worker-1')?.pending).toBe(0);
+  });
+
+  it('D8 regression: exact request proof outranks a carried conversationId that names another worker', async () => {
+    await resetCorrelation();
+    const primeB: Caller = { conversationId: 'c-prime-d8-b' };
+    const a = spawn({ caller: prime, workers: [{ task: 'A work' }] });
+    const b = spawn({ caller: primeB, workers: [{ task: 'B work' }] });
+    expect(bindConversation('worker-1', 'c-worker-d8-a', a.runId)).toBe(true);
+    expect(bindConversation('worker-1', 'c-worker-d8-b', b.runId)).toBe(true);
+    const correlation = await import('../src/main/session/correlation.js');
+    correlation.observeRequestCorrelation({
+      requestId: 'd8-proof-request', conversationId: 'c-worker-d8-b', sessionId: '2026-12-12-d8proof1',
+      messageId: 'd8-proof-message', tool: 'agents', observedAt: Date.now()
+    });
+    // The carried conversationId says worker A; this call's own exact proof says worker B.
+    const caller: Caller = { conversationId: 'c-worker-d8-a', requestId: 'd8-proof-request' };
+    expect(statusForCaller(caller).runId).toBe(b.runId);
+    sendMessage(caller, PRIME_ID, 'actually from B');
+    expect(swarmState(b.runId).agents.find(agent => agent.id === PRIME_ID)?.pending).toBe(1);
+    expect(swarmState(a.runId).agents.find(agent => agent.id === PRIME_ID)?.pending).toBe(0);
+  });
+
+  it('D8 regression: a provider key proven to another conversation grants no prime identity over the carried worker conversation', async () => {
+    await resetCorrelation();
+    const key = '09'.repeat(32);
+    // A provider-owned family: no page proof existed when its prime spawned it.
+    const family = spawn({ caller: { providerSessionKey: key }, workers: [{ task: 'provider work' }] });
+    expect(bindConversation('worker-1', 'c-worker-d8-provider', family.runId)).toBe(true);
+    // Only later does a page prove this key belongs to a different conversation.
+    await proveProviderKey(key, 'c-some-other-chat', '2026-12-12-d8key001', 'd8-key-anchor-request');
+    const caller: Caller = { conversationId: 'c-worker-d8-provider', providerSessionKey: key };
+    expect(statusForCaller(caller).self?.id).toBe('worker-1');
+    expect(agentForCaller(caller)).toBe('worker-1');
+    expect(() => sendMessage(caller, 'prime', 'worker reporting')).not.toThrow();
+    // Attributed as the worker it is, its own finish is accepted as a worker's; attributed
+    // as prime by the key, finishAgent would refuse ("the prime does not finish").
+    expect(() => finishAgent(caller, 'worker done')).not.toThrow();
+  });
+
+  it('D8 regression: a provider key claimed by two chats identifies nobody, and exact proof still rescues its own call', async () => {
+    await resetCorrelation();
+    const primeB: Caller = { conversationId: 'c-prime-d8-conflict-b' };
+    const a = spawn({ caller: prime, workers: [{ task: 'A work' }] });
+    const b = spawn({ caller: primeB, workers: [{ task: 'B work' }] });
+    expect(bindConversation('worker-1', 'c-worker-d8-conflict-a', a.runId)).toBe(true);
+    expect(bindConversation('worker-1', 'c-worker-d8-conflict-b', b.runId)).toBe(true);
+    await proveProviderKey(KEY, 'c-worker-d8-conflict-a', '2026-12-12-d8conf001', 'd8-conflict-a-request');
+    await proveProviderKey(KEY, 'c-worker-d8-conflict-b', '2026-12-12-d8conf002', 'd8-conflict-b-request');
+    // Two native owners claimed the key: it now identifies nobody, in either family.
+    expect(() => statusForCaller({ providerSessionKey: KEY })).toThrow(/WORKER_IDENTITY_LOST/);
+    expect(() => sendMessage({ providerSessionKey: KEY }, PRIME_ID, 'who am I')).toThrow();
+    // That same call carrying its own exact request proof is attributed by the proof alone.
+    expect(statusForCaller({ providerSessionKey: KEY, requestId: 'd8-conflict-b-request' }).runId).toBe(b.runId);
   });
 });
 
@@ -1641,6 +1870,65 @@ describe('a worker that is sleeping', () => {
     expect(noteAgentAlive('c-worker-1', 'call')?.revived).toBe(true);
     expect(swarmState().agents.find((agent) => agent.id === 'worker-1')?.state).toBe('active');
     expect(offerMessages('worker-1').map((message) => message.text)).toEqual(['second piece']);
+  });
+
+  describe('exact revival receipt ownership', () => {
+    function delivered(command: string | null = 'exact-wake') {
+      startSwarm(1);
+      const worker = startWorker('worker-1');
+      finishAgent(worker.caller, 'first task');
+      stageMessages(prime, [{ to: 'worker-1', text: 'next task' }]).commit();
+      const { id, conversationId, runId, messageIds } = pendingWorkerRevivals()[0]!;
+      const claimedAt = Date.now();
+      expect(claimWorkerRevival(id, conversationId, runId)).toBe(true);
+      expect(noteWorkerRevived(id, conversationId, messageIds, command, runId)).toBe(true);
+      return { id, conversationId, runId, messageIds, claimedAt };
+    }
+
+    it('never promotes an overlapping stale command by the timestamp of an exact receipt', () => {
+      const { id, conversationId, runId, claimedAt } = delivered();
+      expect(workerRevivalDeliveredSince(id, conversationId, 'exact-wake', claimedAt, runId)).toBe(true);
+      expect(workerRevivalDeliveredSince(id, conversationId, 'stale-wake', claimedAt, runId)).toBe(false);
+    });
+
+    it('keeps the legacy unread timestamp proof when no command id was stored', () => {
+      const { id, conversationId, runId, claimedAt } = delivered(null);
+      expect(workerRevivalDeliveredSince(id, conversationId, 'legacy', claimedAt, runId)).toBe(true);
+      expect(workerRevivalDeliveredSince(id, 'other-chat', 'legacy', claimedAt, runId)).toBe(false);
+    });
+
+    it('does not reopen a delivered wake when an earlier claim rollback arrives late', () => {
+      const { id, conversationId, runId } = delivered();
+      expect(rollbackWorkerRevivalClaim(id, conversationId, runId)).toBe(false);
+      expect(claimWorkerRevival(id, conversationId, runId)).toBe(false);
+      expect(swarmState().agents.find(row => row.id === id)?.revivable).toBe(false);
+    });
+
+    it('restores the last receipt if a later wake is rolled back, then accepts a fresh command', () => {
+      const { id, conversationId, runId } = delivered();
+      expect(noteAgentAlive(conversationId, 'call')?.revived).toBe(true);
+      finishAgent({ conversationId }, 'second task done');
+      const next = stageMessages(prime, [{ to: id, text: 'withdrawn' }]);
+      next.rollback();
+      const current = () => swarmState().agents.find(row => row.id === id);
+      expect(current()?.lastRevivalCommandId).toBe('exact-wake');
+      stageMessages(prime, [{ to: id, text: 'fresh task' }]).commit();
+      expect(current()?.lastRevivalCommandId).toBeNull();
+      const fresh = pendingWorkerRevivals()[0]!;
+      expect(claimWorkerRevival(id, conversationId, runId)).toBe(true);
+      expect(noteWorkerRevived(id, conversationId, fresh.messageIds, 'fresh-wake', runId)).toBe(true);
+      expect(current()?.lastRevivalCommandId).toBe('fresh-wake');
+    });
+
+    it('makes an exact duplicate ACK idempotent and refuses a competing ACK during liveness wait', () => {
+      const { id, conversationId, runId, messageIds } = delivered();
+      // Only compare the broker data. The snapshot wrapper has a fresh savedAt.
+      const before = structuredClone(snapshotSwarm()?.activeRuns);
+      expect(noteWorkerRevived(id, conversationId, messageIds, 'exact-wake', runId)).toBe(true);
+      expect(snapshotSwarm()?.activeRuns).toEqual(before);
+      expect(noteWorkerRevived(id, conversationId, messageIds, 'stale-wake', runId)).toBe(false);
+      expect(snapshotSwarm()?.activeRuns).toEqual(before);
+    });
   });
 
   it('finishes a delivered wake on the turn that starts after the sleep, not only on the first call', () => {
@@ -5813,5 +6101,46 @@ describe('the Goal step reviewer', () => {
     restoreSwarm(saved);
     expect(isReviewerConversation('c-reviewer-restart')).toBe(true);
     expect(reviewerFor(PRIME_CHAT)).toMatchObject({ label: 'Reviewer', reviewer: true });
+  });
+});
+
+describe('worker slot reservation is all-or-nothing', () => {
+  it('refuses a whole batch when only one of two sleeping recipients can take the last slot', async () => {
+    await setEnabled(true, 2);
+    startSwarm(2);
+    startWorker('worker-1', 'c-slot-1');
+    startWorker('worker-2', 'c-slot-2');
+    finishAgent({ conversationId: 'c-slot-1' }, 'one done');
+    finishAgent({ conversationId: 'c-slot-2' }, 'two done');
+    // Both are asleep with two free slots; the app now allows only one working chat.
+    await setEnabled(true, 1);
+    expect(() => stageMessages(prime, [
+      { to: 'worker-1', text: 'wake one' },
+      { to: 'worker-2', text: 'wake two' }
+    ])).toThrow(/NO_FREE_SLOT/);
+    // Nothing was half-sent: both workers are still asleep with empty inboxes.
+    for (const id of ['worker-1', 'worker-2']) {
+      const worker = swarmState().agents.find(agent => agent.id === id);
+      expect(worker?.state).toBe('sleeping');
+      expect(worker?.pending).toBe(0);
+    }
+    await setEnabled(true, 3);
+  });
+
+  it('returns the reserved slot and the queued message when a wake is rolled back', async () => {
+    await setEnabled(true, 2);
+    startSwarm(1);
+    startWorker('worker-1', 'c-slot-rollback');
+    finishAgent({ conversationId: 'c-slot-rollback' }, 'done');
+    const staged = stageMessages(prime, [{ to: 'worker-1', text: 'next slice' }]);
+    expect(swarmState().agents.find(agent => agent.id === 'worker-1')?.state).toBe('waking');
+    expect(freeWorkerSlots()).toBe(1);
+    staged.rollback();
+    const worker = swarmState().agents.find(agent => agent.id === 'worker-1');
+    expect(worker?.state).toBe('sleeping');
+    expect(worker?.pending).toBe(0);
+    expect(freeWorkerSlots()).toBe(2);
+    // The rolled-back message is not offered later as if it had been sent.
+    expect(offerMessages('worker-1')).toEqual([]);
   });
 });

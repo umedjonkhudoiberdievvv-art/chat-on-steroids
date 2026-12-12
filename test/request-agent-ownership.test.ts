@@ -359,7 +359,11 @@ it('upgrades a provider-only owner only when the same request receives matching 
   expect(broker.statusForCaller(pageCaller).runId).toBe(spawned.runId);
   expect(broker.primeConversation(spawned.runId)).toBe('provider-prime-page-upgrade');
   // Once the exact page proof upgrades the family, a provider-only caller cannot retain ownership.
-  expect(broker.statusForCaller({ providerSessionKey, requestId: 'wfr_provider_later_unproven' }).state.agents).toEqual([]);
+  const unproven = { providerSessionKey, requestId: 'wfr_provider_later_unproven' };
+  expect(broker.statusForCaller(unproven).state.agents).toEqual([]);
+  expect(() => broker.sendMessage(unproven, 'worker-1', 'Must not reach the proven family')).toThrow();
+  expect(() => broker.spawn({ caller: unproven, workers: [{ task: 'Must not create a duplicate family' }] })).toThrow();
+  expect(broker.snapshotSwarm()?.activeRuns?.map(run => run.runId)).toEqual([spawned.runId]);
 });
 
 it('upgrades a provider-only owner when a different request in the same session later receives native page proof', async () => {
@@ -582,6 +586,52 @@ it('moves active and parked fleets through a handoff and attaches later proof to
   broker.restoreSwarm(broker.snapshotSwarm());
   await broker.reconcileAgentRequestOwners();
   expect(broker.agentFamiliesForCaller(replacement)).toHaveLength(3);
+});
+
+it('provider worker custody: restored provisional ownership never masks an exact worker during attachment', async () => {
+  await permit(false);
+  const prime = { conversationId: 'custody-prime' };
+  await createSession(prime);
+  const root = broker.spawn({ caller: prime, workers: [{ task: 'Existing worker' }] });
+  const conversationId = 'custody-worker';
+  expect(broker.bindConversation('worker-1', conversationId, root.runId)).toBe(true);
+  const session = await createSession({ conversationId });
+  const providerSessionKey = '73'.repeat(32);
+  const requestId = 'wfr_custody_before_proof';
+  const caller = { providerSessionKey, requestId };
+  // This worker's request arrived before the native page identified its originating chat.
+  const temporary = broker.spawn({ caller, workers: [{ task: 'Accepted before page proof' }] });
+  broker.restoreSwarm(broker.snapshotSwarm());
+  await observeProviderSessionRequest(requestId, providerSessionKey);
+  observeRequestCorrelation({ requestId, conversationId, sessionId: session.id,
+    messageId: 'custody-exact-proof', tool: 'agents', observedAt: Date.now() });
+  // Do not wait for the asynchronous parent repair: the request already has proof.
+  expect(broker.agentForCaller(caller)).toBe('worker-1');
+  expect(broker.statusForCaller(caller).runId).toBe(root.runId);
+  expect(broker.agentForCaller({ providerSessionKey })).toBe('worker-1');
+  expect(() => broker.sendMessage({ ...caller, runId: temporary.runId }, 'worker-1', 'must not publish')).toThrow();
+  await broker.reconcileAgentRequestOwners();
+  expect(broker.primeConversation(temporary.runId)).toBe(prime.conversationId);
+  expect(broker.agentForCaller(caller)).toBe('worker-1');
+  expect(broker.agentFamiliesForCaller(prime)).toHaveLength(2);
+});
+
+it('provider worker custody: a provisional provider cannot absorb its own bound worker on reconnect', async () => {
+  await permit(false);
+  const providerSessionKey = '74'.repeat(32);
+  const family = broker.spawn({ caller: { providerSessionKey }, workers: [{ task: 'Worker only' }] });
+  const conversationId = 'custody-reconnected-worker';
+  expect(broker.bindConversation('worker-1', conversationId, family.runId)).toBe(true);
+  const requestId = 'wfr_custody_worker_reconnected';
+  await observeProviderSessionRequest(requestId, providerSessionKey);
+  observeRequestCorrelation({ requestId, conversationId, sessionId: (await createSession({ conversationId })).id,
+    messageId: 'custody-worker-proof', tool: 'agents', observedAt: Date.now() });
+  expect(broker.identify({ providerSessionKey, requestId }).role).toBe('worker');
+  expect(broker.statusForCaller({ providerSessionKey }).self?.id).toBe('worker-1');
+  expect(broker.agentForCaller({ providerSessionKey, requestId: 'wfr_unregistered_custody_request' })).toBeNull();
+  expect(broker.finishAgent({ providerSessionKey }, 'done').info.state).toBe('sleeping');
+  expect(broker.releaseQuiescentRun()).toBe(true);
+  expect(broker.statusForCaller({ providerSessionKey }).self?.id).toBe('worker-1');
 });
 
 it('recovers a pre-existing rogue worker fleet under its actual prime without promoting the worker', async () => {

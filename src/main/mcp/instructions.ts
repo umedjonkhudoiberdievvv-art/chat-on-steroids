@@ -71,10 +71,11 @@ export async function currentCoreInstructions(library?: SkillLibrary): Promise<s
  *
  * Empty is the normal case and adds nothing at all, not even the heading.
  */
-function userInstructions(): string[] {
+export function userInstructions(): string[] {
   const text = getConfig().mcp.instructions.trim();
-  if (!text) return [];
-  return ['', "The user's own standing instructions for this connector:", text.slice(0, MAX_MCP_INSTRUCTIONS_CHARS)];
+  // MCP initialization is shared across chats/projects and can be cached by
+  // clients. It has no project-specific disclosure authority.
+  return text ? ['', "The user's own standing instructions for this connector:", text.slice(0, MAX_MCP_INSTRUCTIONS_CHARS)] : [];
 }
 
 function coreInstructions(ctx: ToolContext, platform: NodeJS.Platform, skills: string): string {

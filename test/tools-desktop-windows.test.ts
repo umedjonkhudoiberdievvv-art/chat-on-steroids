@@ -206,6 +206,7 @@ describe('Windows Desktop public registrar', () => {
     const failure = await api.call('click', { window, x: 10, y: 10 });
     expect(failure.isError).toBe(true);
     expect(failure.structuredContent.error).toMatchObject({ code: 'STALE_FRAME', completed_count: 1, failed_index: 1, completed_routes: ['uia'] });
+    expect(failure.structuredContent.error.route).toMatchObject({ method: 'cos_desktop', fallbacks: [], reason: expect.stringContaining('no alternative mutation') });
     expect(failure.content[0].text).toContain('get_window_state');
     expect(failure.content[0].text).toContain('Do not repeat');
     expect(native.apis[0].click).toHaveBeenCalledOnce();
@@ -223,8 +224,117 @@ describe('Windows Desktop public registrar', () => {
     const failure = await api.call('get_window_state', { window });
     expect(failure.isError).toBe(true);
     expect(failure.structuredContent.error).toMatchObject({ code, completed_count: null });
+    expect(failure.structuredContent.error.route).toMatchObject({ method: 'cos_desktop', fallbacks: [] });
     expect(failure.content[0].text).toContain(recovery);
     expect(native.apis[0].get_window_state).toHaveBeenCalledOnce();
     expect(native.apis[0].activate_window).not.toHaveBeenCalled();
+  });
+});
+
+describe('Windows Desktop verdict, circuit breaker and input locks (integration)', () => {
+  it('attaches a structured effect verdict to input results', async () => {
+    const api = surface();
+    const r = await api.call('type_text', { window, text: 'hi' });
+    expect(r.structuredContent.effect).toBe('unverifiable');
+    expect(r.structuredContent.outcome).toBe('unknown');
+    expect(r.content[0].text).toContain('observe to verify');
+  });
+
+  it('opens a circuit after repeated native failures and refuses without invoking again', async () => {
+    const api = surface();
+    await api.call('list_windows');
+    for (let i = 0; i < 5; i++) {
+      native.apis.at(-1)!.press_key.mockRejectedValueOnce(new ComputerError('UIA_FAILED: boom'));
+      await api.call('press_key', { window, key: 'Control_L+s' });
+    }
+    const before = native.apis.at(-1)!.press_key.mock.calls.length;
+    const refused = await api.call('press_key', { window, key: 'Control_L+s' });
+    expect(refused.isError).toBe(true);
+    expect(refused.content[0].text).toContain('CIRCUIT_OPEN');
+    expect(native.apis.at(-1)!.press_key.mock.calls.length).toBe(before);
+  });
+
+  it('serializes input on the same window but not on independent windows', async () => {
+    const api = surface();
+    await api.call('list_windows');
+    let release!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    native.apis.at(-1)!.click.mockImplementationOnce(async () => { await gate; return undefined; });
+    const first = api.call('click', { window, x: 1, y: 2 });
+    await new Promise(r => setTimeout(r, 0));
+    native.call = { caller: { sessionId: 'other-agent' } };
+    const busy = await api.call('click', { window, x: 3, y: 4 });
+    expect(busy.isError).toBe(true);
+    expect(busy.content[0].text).toContain('WINDOW_BUSY');
+    const other = await api.call('click', { window: { app: 'other.exe', id: 99 }, x: 5, y: 6 });
+    expect(other.isError).toBeUndefined();
+    native.call = { caller: { sessionId: `test-${++principalSequence}` } };
+    release();
+    await first;
+  });
+
+  it('reports a stale ref as a structured recovery with a router decision', async () => {
+    const api = surface();
+    await api.call('list_windows');
+    native.apis.at(-1)!.click.mockRejectedValueOnce(new ComputerError('STALE_REF: observe again'));
+    const r = await api.call('click', { window, element_index: 1 });
+    expect(r.isError).toBe(true);
+    expect(r.structuredContent.error.code).toBe('STALE_REF');
+    expect(r.structuredContent.error.route.method).toBeDefined();
+  });
+
+  it('recovers a read once after helper retirement but never repeats input', async () => {
+    const api = surface();
+    await api.call('list_windows');
+    const driver = native.apis.at(-1)!;
+    driver.list_windows.mockClear().mockRejectedValueOnce(new ComputerError('Desktop helper failed: exited'))
+      .mockResolvedValueOnce([window]);
+    const recovered = await api.call('list_windows');
+    expect(recovered.isError).toBeUndefined();
+    expect(driver.list_windows).toHaveBeenCalledTimes(2);
+    driver.type_text.mockRejectedValueOnce(new ComputerError('Desktop helper failed: exited'));
+    await expect(api.call('type_text', { window, text: 'do not repeat' })).rejects.toThrow('Desktop helper failed');
+    expect(driver.type_text).toHaveBeenCalledOnce();
+    driver.get_window.mockRejectedValueOnce(new ComputerError('STALE_WINDOW: closed'));
+    expect((await api.call('get_window', { id: window.id, app: window.app })).isError).toBe(true);
+    expect(driver.get_window).toHaveBeenCalledOnce();
+  });
+
+  it('refuses overlapping input on the same window even from the same session and across methods', async () => {
+    const api = surface();
+    await api.call('list_windows');
+    const driver = native.apis.at(-1)!;
+    let release!: () => void;
+    let entered!: () => void;
+    const started = new Promise<void>(r => { entered = r; });
+    const gate = new Promise<void>(r => { release = r; });
+    driver.click.mockImplementationOnce(async () => { entered(); await gate; });
+    const first = api.call('click', { window, x: 1, y: 2 });
+    await started;
+    try {
+      const overlap = await api.call('type_text', { window, text: 'must not interleave' });
+      expect(overlap.content[0].text).toContain('WINDOW_BUSY');
+      expect(driver.type_text).not.toHaveBeenCalled();
+    } finally { release(); await first; }
+    expect((await api.call('type_text', { window, text: 'after release' })).isError).toBeUndefined();
+    expect(driver.type_text).toHaveBeenCalledOnce();
+  });
+
+  it('counts concurrent native failures against the current breaker and ignores a late pre-open success', async () => {
+    const api = surface();
+    await api.call('list_windows');
+    const driver = native.apis.at(-1)!;
+    let finish!: (value: unknown) => void;
+    driver.list_apps.mockImplementationOnce(() => new Promise(r => { finish = r; }));
+    const old = api.call('list_apps');
+    try {
+      for (let i = 0; i < 5; i++) driver.list_apps.mockRejectedValueOnce(new ComputerError('UIA_FAILED: concurrent failure'));
+      await Promise.all(Array.from({ length: 5 }, () => api.call('list_apps')));
+      const blocked = await api.call('list_apps');
+      expect(blocked.content[0].text).toContain('CIRCUIT_OPEN');
+      expect(driver.list_apps).toHaveBeenCalledTimes(6);
+    } finally { finish([]); await old; }
+    expect((await api.call('list_apps')).content[0].text).toContain('CIRCUIT_OPEN');
+    expect(driver.list_apps).toHaveBeenCalledTimes(6);
   });
 });

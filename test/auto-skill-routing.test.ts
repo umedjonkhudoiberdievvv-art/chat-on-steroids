@@ -4,7 +4,8 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { defaultConfig, getConfig, initConfigPath, saveConfig } from '../src/main/config.js';
 import { flushDurable, initDurableStore, resetDurableForTests } from '../src/main/durable.js';
-import { initSkillsPath, importSkillPackage } from '../src/main/skills.js';
+import { initSkillsPath, importSkillPackage, refreshSkillRoutingCatalog, setManagedSkillEnabled } from '../src/main/skills.js';
+import { rawPromises as rawFs } from '../src/main/rawfs.js';
 import { editQueuedInput, enqueueInput, listInputs, resetInputForTests, type InputArgs, type InputEntry } from '../src/main/session/input.js';
 import { createSession, initSessionStore, resetSessionStoreForTests } from '../src/main/session/store.js';
 import { prepareSessionPrompt, prepareSkillFollowup } from '../src/main/session/prompt.js';
@@ -207,14 +208,63 @@ it('does not widen filesystem roots or capabilities when automatic routing is ev
   expect({ roots: getConfig().roots, capabilities: getConfig().capabilities, readOnly: getConfig().readOnly }).toEqual(before);
 });
 
-it('routes from the published metadata snapshot without rereading SKILL.md bodies at admission', async () => {
-  await install('code-review', 'Code Review', 'Review source code changes for correctness and maintainability.');
+it('refreshes an externally changed Skill before routing a new message, without UI refresh', async () => {
+  await install('code-review', 'Code Review', 'Review source changes.');
   await enableAutoRouting();
-  // The imported metadata is already published. Make the body invalid for a fresh catalog scan;
-  // routing must still use that snapshot and defer the selected body read until prompt preparation.
-  await fs.writeFile(path.join(directory, 'skills', 'code-review', 'SKILL.md'), 'x'.repeat(140_000));
-  const row = await enqueueInput(request('Please use Code Review for this source change.'));
-  expect(routedIds(row)).toEqual(['code-review']);
+  const authored = 'Please use Code Review for this source change.';
+  const old = await enqueueInput(request(authored));
+  await fs.writeFile(path.join(directory, 'skills', 'code-review', 'SKILL.md'),
+    '---\nname: Code Review\ndescription: Review source changes.\n---\n\nUPDATED_BODY\n');
+  const fresh = await enqueueInput(request(authored));
+  expect(routedIds(fresh)).toEqual(['code-review']);
+  expect(fresh.autoSkills![0]!.revision).not.toBe(old.autoSkills![0]!.revision);
+  expect(await prepareSessionPrompt(authored, fresh)).toContain('UPDATED_BODY');
+  await expect(prepareSessionPrompt(authored, old)).rejects.toThrow(/changed|revision|route/i);
+});
+
+it('omits externally invalidated and removed Skills, and discovers a new valid package', async () => {
+  await install('code-review', 'Code Review', 'Review source changes.');
+  await enableAutoRouting();
+  const file = path.join(directory, 'skills', 'code-review', 'SKILL.md');
+  const authored = 'Please use Code Review for this source change.';
+  await fs.writeFile(file, 'x'.repeat(140_000));
+  expect(routedIds(await enqueueInput(request(authored)))).toEqual([]);
+  await fs.unlink(file);
+  expect(routedIds(await enqueueInput(request(authored)))).toEqual([]);
+  const added = path.join(directory, 'skills', 'fresh-review');
+  await fs.mkdir(added);
+  await fs.writeFile(path.join(added, 'SKILL.md'), '---\nname: Fresh Review\ndescription: Review changes.\n---\n\nNEW_BODY\n');
+  const fresh = await enqueueInput(request('Use Fresh Review.'));
+  expect(routedIds(fresh)).toEqual(['fresh-review']);
+  expect(await prepareSessionPrompt(fresh.text, fresh)).toContain('NEW_BODY');
+});
+
+it('reads only changed bodies and keeps disabled Skills out of refreshed metadata', async () => {
+  await install('code-review', 'Code Review', 'Review changes.');
+  await install('security-audit', 'Security Audit', 'Inspect trust boundaries.');
+  await install('disabled-review', 'Disabled Review', 'Do not route this.');
+  await setManagedSkillEnabled('disabled-review', false);
+  const old = await refreshSkillRoutingCatalog();
+  await fs.writeFile(path.join(directory, 'skills', 'code-review', 'SKILL.md'),
+    '---\nname: New Review\ndescription: New description.\n---\n\nUPDATED_BODY\n');
+  await fs.writeFile(path.join(directory, 'skills', 'disabled-review', 'SKILL.md'), '# Disabled review\n\nExternal edit.');
+  const spy = vi.spyOn(rawFs, 'open');
+  try {
+    const refreshed = await refreshSkillRoutingCatalog();
+    const opened = spy.mock.calls.map(args => String(args[0])).filter(file => file.endsWith('SKILL.md'));
+    expect(opened).toHaveLength(2);
+    expect(opened.some(file => file.includes('security-audit'))).toBe(false);
+    expect(refreshed.map(skill => skill.id)).toEqual(['code-review', 'security-audit']);
+    expect(refreshed[0]).toMatchObject({ name: 'New Review', description: 'New description.' });
+    expect(refreshed[0]!.revision).not.toBe(old[0]!.revision);
+    expect(refreshed[1]!.revision).toBe(old[1]!.revision);
+    spy.mockClear();
+    expect(await refreshSkillRoutingCatalog()).toEqual(refreshed);
+    expect(spy.mock.calls.filter(args => String(args[0]).endsWith('SKILL.md'))).toHaveLength(0);
+  } finally { spy.mockRestore(); }
+  await enableAutoRouting();
+  expect(routedIds(await enqueueInput(request('Use New Review.')))).toEqual(['code-review']);
+  expect(routedIds(await enqueueInput(request('Use Disabled Review.')))).toEqual([]);
 });
 
 it('keeps auto-routed opening preparation metadata-only and reads only the selected full Skill body', async () => {

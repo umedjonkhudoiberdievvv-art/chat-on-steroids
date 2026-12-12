@@ -45,13 +45,19 @@ import {
 } from '../sandbox.js';
 import { currentWorkspace, forgetMissingWorkspace, learnedEntriesFor, learnWorkspace, setCurrentWorkspace } from '../workspace.js';
 import { lookupWorkerWorkspace, validateWorkerWorkspaceLease } from '../worktrees/index.js';
-import { getSessionProject, sessionSecretsShieldOff } from '../projects.js';
+import { getProject, getSessionProject, projectWorkspace, sessionSecretsShieldOff } from '../projects.js';
+import { projectMemoryProjection, projectMemoryEpoch } from '../memory.js';
+import { isChatTrusted } from '../session/trusted-chats.js';
+import { isSessionRemoving } from '../session/removal.js';
+import { userPromptText } from '../../shared/user-prompt.js';
 import { shieldToolResult } from '../secrets-shield.js';
+import { sanitizeUntrusted } from '../security-sanitize.js';
 import { firstTaskRoot, resolveLinkedSkillAlias } from '../skill-access.js';
+import { applicableSkillsForTask, isLearnableTool, learnedTaskText, markSessionSkillsApplied, persistVerifiedSkill, skillApplicationBlock } from '../skill-learning.js';
 import { isUserSkillVirtualPath, resolveUserSkillPath } from '../user-skills.js';
 import { ExecError } from '../exec.js';
 import { ComputerError } from '../computer/index.js';
-import { getConfig } from '../config.js';
+import { effectiveCapabilities, getConfig } from '../config.js';
 import { noteToolCall, toolOutcome } from '../diagnostics-facts.js';
 import {
   AgentError,
@@ -116,7 +122,7 @@ import {
   recordProgress,
   recordToolCall
 } from '../session/recorder.js';
-import { requestCorrelation } from '../session/correlation.js';
+import { requestCorrelation, requestCorrelationMatchesProviderSession } from '../session/correlation.js';
 import { summarizeRunningCall } from '../session/summarize.js';
 import { anyChatBlocked, BLOCKED_CHAT_REFUSAL, isChatBlocked } from '../session/blocked-chats.js';
 import { ROTATION_FENCE_REFUSAL, rotationFenced } from '../rotation-fence.js';
@@ -134,12 +140,13 @@ import {
   conversationAttachment,
   replacementOf,
   findSessionByConversation,
+  readLatestUserMessage,
   getSession,
   requestBelongsToActiveTurn,
   requestTurnOwnershipCutoff
 } from '../session/store.js';
 import { sessionFinishDeadline } from '../session/finish.js';
-import type { ToolOutcome } from '../../shared/session.js';
+import type { SessionSummary, ToolOutcome } from '../../shared/session.js';
 
 /** The page's exact proof of a request id, by which a running call counts for its chat. */
 const requestOwner = (requestId: string): string | null => requestCorrelation(requestId)?.conversationId ?? null;
@@ -518,10 +525,46 @@ function noteTransportIdentity(transportKey: string | null): void {
  * project is looked up only once something was found, so ordinary output costs one quick test.
  * A project that cannot be read keeps the shield on. The log names what was hidden, never the value.
  */
+/** Prompt-injection neutralization for any model-facing tool result. Exported for its integration test. */
+export function sanitizeToolResult<T extends ToolResult>(result: T): { result: T; flagged: number } {
+  let flagged = 0;
+  const sanitizeText = (text: string): string => {
+    const safe = sanitizeUntrusted(text);
+    if (safe.flagged) flagged++;
+    return safe.text;
+  };
+  // Some MCP hosts consume structuredContent instead of the text projection.
+  // Apply the same guard to JSON string values, retaining clean objects and
+  // their exact schema. Binary MCP content blocks are handled separately.
+  const sanitizeValue = (value: unknown): unknown => {
+    if (typeof value === 'string') return sanitizeText(value);
+    if (!value || typeof value !== 'object') return value;
+    if (Array.isArray(value)) {
+      const next = value.map(sanitizeValue);
+      return next.some((item, index) => item !== value[index]) ? next : value;
+    }
+    const entries = Object.entries(value);
+    const next = entries.map(([key, item]) => [key, sanitizeValue(item)] as const);
+    return next.some((entry, index) => entry[1] !== entries[index]![1]) ? Object.fromEntries(next) : value;
+  };
+  const content = result.content.map(item => {
+    if (item.type !== 'text') return item;
+    const text = sanitizeText(item.text);
+    return text === item.text ? item : { ...item, text };
+  });
+  const structured = sanitizeValue(result.structuredContent) as T['structuredContent'];
+  return { result: flagged ? { ...result, content, ...(structured !== undefined ? { structuredContent: structured } : {}) } : result, flagged };
+}
+
 async function shieldOutput(context: CallContext, name: string, result: ToolResult): Promise<ToolResult> {
-  if (getConfig().ui.secretsShield === false) return result;
-  const shielded = shieldToolResult(result);
-  if (!shielded.masked.length) return result;
+  const shieldOn = getConfig().ui.secretsShield !== false;
+  const shielded = shieldOn ? shieldToolResult(result) : { result, masked: [] as ReturnType<typeof shieldToolResult>['masked'] };
+  // Prompt-injection sanitization always runs: tool output is untrusted data.
+  const { result: out, flagged } = sanitizeToolResult(shielded.result);
+  if (!shielded.masked.length) {
+    if (flagged) logWarn(`prompt-injection: neutralized ${flagged} text block(s) in the ${name} result`);
+    return out;
+  }
   const counts = new Map<string, number>();
   for (const kind of shielded.masked) counts.set(kind, (counts.get(kind) ?? 0) + 1);
   const what = [...counts].map(([kind, count]) => `${count} ${kind}${count > 1 ? 's' : ''}`).join(', ');
@@ -532,10 +575,13 @@ async function shieldOutput(context: CallContext, name: string, result: ToolResu
   }) : false;
   if (projectOff) {
     logInfo(`secrets shield: off for this chat's project; the ${name} result went out with ${what} unmasked`);
-    return result;
+    // Disabling secret masking is not a grant to bypass the injection guard.
+    const unmasked = sanitizeToolResult(result);
+    if (unmasked.flagged) logWarn(`prompt-injection: neutralized ${unmasked.flagged} text block(s) in the ${name} result`);
+    return unmasked.result;
   }
   logInfo(`secrets shield: hid ${what} in the ${name} result`);
-  return shielded.result;
+  return out;
 }
 
 async function withBackgroundExecRecovery(
@@ -1233,6 +1279,39 @@ async function dispatchTracked(
     delivered = await withBackgroundExecRecovery(context, delivered, name);
   }
   if (!nested) delivered = await withIdentityRecoveredNotice(context, delivered);
+  if (!nested && handlerRan && !deliveryFenced && surface !== 'plugins' &&
+      context.caller.sessionId && context.caller.conversationId && isLearnableTool(name)) {
+    const sessionKey = context.caller.sessionId;
+    try {
+      // A missing/revoked project must not turn into a global learned skill.
+      // Handler scope has already exited; restore the exact call context for
+      // the workspace owner's lookup instead of resolving an anonymous cwd.
+      const { workspace, missing } = await runInCallContext(context, liveWorkspace);
+      if (missing) throw new Error('learned workspace unavailable');
+      const contextKey = workspace?.real;
+      const task = learnedTask(name, args);
+      const applicationKey = (id: string): string => JSON.stringify([sessionKey, contextKey ?? null, id]);
+      const learned = await applicableSkillsForTask(task, 3, contextKey);
+      // A miss consumes nothing. A later relevant call in the same session
+      // can still receive a different learned reference.
+      const block = skillApplicationBlock(learned.filter(skill => markSessionSkillsApplied(applicationKey(skill.id))));
+      if (block) delivered = { ...delivered, content: [...delivered.content, { type: 'text', text: `\n\n${block}` }] };
+      const evidence = verifiedOutcomeEvidence(result, surface);
+      if (evidence) {
+        // Await publication before returning the confirmed result. The skill
+        // library can then be reloaded immediately without losing this experience.
+        const saved = await persistVerifiedSkill(
+          { task, steps: [{ tool: name, args: (args ?? {}) as Record<string, unknown>, effect: 'confirmed' }], verified: true, context: contextKey },
+          { sessionId: sessionKey, evidence: `${name}: ${evidence}`, success: true, origin: 'kernel', evidenceTool: name, contextKey }
+        );
+        if (saved) markSessionSkillsApplied(applicationKey(saved.id));
+      }
+    } catch {
+      // Learning is optional; a storage/context failure cannot change a
+      // completed native action into an error or cause it to be repeated.
+      logWarn('skill-learning: could not resolve context or update learned skills');
+    }
+  }
   if (surface === 'plugins' && delivered.content.length > baseResult.content.length) {
     // All delivery projections above append to the immutable handler result. Only these
     // new app-authored blocks need redacting; traversing its large external payload again
@@ -1298,8 +1377,77 @@ async function dispatchTracked(
   else if (!deliveryFenced && !context.caller.runId) {
     for (const family of agentFamiliesForCaller(context.caller)) if (family.running) releaseQuiescentRun({}, family.run_id);
   }
+  // Only after recording: the request-to-turn join is now available, and revocable facts
+  // must not be copied into the generic transcript, logs or a cached initialization prompt.
+  if (!nested && !deliveryFenced && handlerRan && !delivered.isError && !identityFree &&
+      surface === 'core' && inboundProviderRequest() && callerSession?.projectId &&
+      (!context.agent || context.agent === 'prime') && context.caller.conversationId &&
+      !userInput.messages.length && !isFinish && name !== 'session_finish') {
+    try {
+      const receipt = await recording;
+      if (receipt?.attribution === 'request_id' && receipt.requestId === context.caller.requestId &&
+          receipt.conversationId === context.caller.conversationId && !receipt.providerSessionAnchor)
+        delivered = await withProjectFacts(context.caller, callerSession, delivered);
+    } catch { /* Optional local context must not fail or replay the completed tool. */ }
+  }
   markTiming('recorder', true);
   return delivered;
+}
+
+// No fact text is cached: this set only prevents duplicate offers on concurrent calls in one turn.
+const projectFactOffers = new Set<string>();
+async function withProjectFacts(caller: CallCaller, original: SessionSummary, result: ToolResult): Promise<ToolResult> {
+  const { requestId, sessionId, conversationId, setupProfileId } = caller;
+  const { activeTurnId, projectId } = original;
+  if (!requestId || !sessionId || !conversationId || !setupProfileId || !activeTurnId || !projectId ||
+      caller.providerSessionAnchor || original.id !== sessionId || original.conversationId !== conversationId ||
+      !isChatTrusted(conversationId)) return result;
+  const key = JSON.stringify([setupProfileId, projectId, sessionId, conversationId, activeTurnId]);
+  const exact = () => {
+    const proof = requestCorrelation(requestId);
+    const config = getConfig();
+    return !projectFactOffers.has(key) && proof?.sessionId === sessionId && proof.conversationId === conversationId &&
+      !proof.providerSessionAnchor && (!caller.providerSessionKey || requestCorrelationMatchesProviderSession(proof, caller.providerSessionKey)) &&
+      setupProfileId === (config.tunnel.profileId ?? 'default') && config.sessions.record && effectiveCapabilities(config).read &&
+      isChatTrusted(conversationId) && !isChatBlocked(conversationId) && !isSessionRemoving(sessionId) &&
+      !workerPrimeOwner(conversationId).owned && !compactingConversation(conversationId) && !rotationFenced(conversationId);
+  };
+  const questionId = original.timelineTurns?.[activeTurnId]?.questionId;
+  const matches = (s: SessionSummary | null) => s?.id === sessionId && s.conversationId === conversationId &&
+    s.chatIds.at(-1) === conversationId && s.projectId === projectId && !s.endedAt && !s.workerAssignment &&
+    (!s.origin || s.origin.kind === 'desktop') && s.activeTurnId === activeTurnId &&
+    s.timelineTurns?.[activeTurnId]?.questionId === questionId && s.nativeQuestion?.messageId === questionId;
+  if (!questionId || !matches(original) || !exact()) return result;
+  const cutoff = await requestTurnOwnershipCutoff(sessionId, conversationId);
+  if (cutoff === null || !await requestBelongsToActiveTurn(sessionId, conversationId, requestId, activeTurnId, cutoff) ||
+      await conversationAttachment(conversationId, sessionId) !== 'current') return result;
+  const question = await readLatestUserMessage(sessionId);
+  if (question?.messageId !== questionId || question.automatic || question.scheduled || question.via ||
+      question.source === 'mcp' || question.inputDelivery === 'offered' || question.message.truncated) return result;
+  // Never search by model arguments, tool text, setup instructions or an inferred cwd.
+  const authored = question.authoredText ?? userPromptText(question.message.text) ?? question.message.text;
+  // Do not search a malformed setup frame or an automatic handoff as though the person wrote it.
+  if (/(?:COS_CONTEXT|CLF-(?:RESUME|HANDOFF))\s*:/i.test(authored.replaceAll('\\', ''))) return result;
+  const epoch = projectMemoryEpoch();
+  const projection = await projectMemoryProjection(projectId, authored, setupProfileId);
+  if (!projection) return result;
+  const project = await getProject(projectId);
+  if (!project || project.ungrouped || project.remote || !(await projectWorkspace(projectId))) return result;
+  const current = await findSessionByConversation(conversationId, { requireUnique: true });
+  if (!matches(current) || epoch !== projectMemoryEpoch() || !exact()) return result;
+  // The earliest selected consent may have expired during the last ownership checks.
+  // No await between this fence, reserving the offer and returning either projection.
+  if (!(Date.now() < projection.expiresAt)) return result;
+  const { block } = projection;
+  projectFactOffers.add(key);
+  if (projectFactOffers.size > 512) projectFactOffers.delete(projectFactOffers.values().next().value!);
+  const extra = result.structuredContent?.['supplemental_context'];
+  return {
+    ...result,
+    content: [...result.content, { type: 'text', text: '\n\n' + block }],
+    ...(result.structuredContent ? { structuredContent: { ...result.structuredContent,
+      supplemental_context: [typeof extra === 'string' ? extra : '', block].filter(Boolean).join('\n') } } : {})
+  };
 }
 
 /** Whether this handler must know which chat it is before resolving its paths. */
@@ -1350,6 +1498,55 @@ function isFinishCall(name: string, args: unknown): boolean {
   if (name !== 'agents') return false;
   if (!args || typeof args !== 'object') return false;
   return (args as Record<string, unknown>)['action'] === 'finish';
+}
+
+/** Bounded task text a learned skill can be matched against. Built only from
+ * allowlisted, redacted arguments — raw args (which may carry credentials,
+ * typed text or confidential payloads) never reach a persisted skill. */
+function learnedTask(name: string, args: unknown): string {
+  return learnedTaskText(name, args);
+}
+
+/**
+ * Evidence that an outcome really happened, as judged by the kernel — not by
+ * the tool. External/plugin surfaces are never trusted: their structuredContent
+ * is their own claim. A trusted in-process surface must also corroborate the
+ * confirmation with an explicit verified flag, and the sibling
+ * fields must not contradict each other. Null for anything unconfirmed.
+ */
+export function verifiedOutcomeEvidence(result: ToolResult, surface: SurfaceId): string | null {
+  if (result.isError || surface === 'plugins') return null;
+  const structured = result.structuredContent;
+  if (!structured) return null;
+  const outcome = structured['outcome'];
+  const effect = structured['effect'];
+  // A confirmation claim must not be contradicted by its sibling field: an
+  // effect='confirmed' beside outcome='failure'/'unknown'/'partial' (or an
+  // outcome='success' beside effect='unverifiable'/'suspected_noop') is a
+  // false positive, not proof. Postcondition outcomes use the OutcomeKind
+  // vocabulary ('success'), while older tools may emit 'confirmed'; accept
+  // either spelling only when the other field, if present, agrees.
+  const outcomeConfirms = outcome === 'confirmed' || outcome === 'success';
+  const outcomeContradicts = outcome !== undefined && !outcomeConfirms;
+  const effectConfirms = effect === 'confirmed';
+  const effectContradicts = effect !== undefined && !effectConfirms;
+  if (!outcomeConfirms && !effectConfirms) return null;
+  if (outcomeContradicts || effectContradicts) return null;
+  if (structured['verified'] !== true) return null;
+  // A native void return is initially code=unknown; the Windows registrar can
+  // upgrade that outcome after an independent read-back. Require that explicit
+  // successful postcondition rather than treating an unknown driver code as proof.
+  const code = structured['code'];
+  const readBackConfirmed = surface === 'desktop' && effectConfirms && outcomeConfirms &&
+    typeof structured['postcondition'] === 'string' && structured['postcondition'].trim().length > 0;
+  if (code !== undefined && code !== 'ok' && !(code === 'unknown' && readBackConfirmed)) return null;
+  if (structured['escalation'] !== undefined) return null;
+  return JSON.stringify({
+    outcome: outcome ?? null,
+    effect: effect ?? null,
+    verified: structured['verified'] === true,
+    code: typeof structured['code'] === 'string' ? structured['code'] : null,
+  }).slice(0, 300);
 }
 
 /**

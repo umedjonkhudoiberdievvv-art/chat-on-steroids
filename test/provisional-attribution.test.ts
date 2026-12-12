@@ -728,3 +728,47 @@ it('only provider ingress can capture presentation context; handlers retain unkn
   await flushRecorder();
   expect(await calls(id)).toHaveLength(1);
 });
+
+it.each(['provider', 'unattributed'].flatMap(origin =>
+  ['before', 'during', 'after'].map(phase => ({ origin, phase }))))(
+  'preserves $origin process exit $phase exact native relocation without duplicating its UUID', async ({ origin, phase }) => {
+    const requestId = 'late-exit';
+    let source: string | undefined;
+    if (origin === 'provider') {
+      source = await begin();
+      const key = 'c'.repeat(64);
+      await observeProviderSessionRequest('page-chat-a-turn-a', key);
+      await observeProviderSessionRequest(requestId, key);
+    }
+    let finish!: (exit: ProcessCompletion) => void;
+    const processCompletion = new Promise<ProcessCompletion>(resolve => { finish = resolve; });
+    const original = await recordToolCall({ tool: 'exec_command', args: { cmd: 'fixture' }, content: [],
+      requestId, startedAt: Date.now(), durationMs: 1, outcome: 'ok',
+      evidence: { ...emptyEvidence(), processCompletion, running: true, processSessionId: '534' } });
+    if (origin === 'provider') expect(original?.providerSessionAnchor).toBe('page-chat-a-turn-a');
+    else {
+      expect(original).toMatchObject({ attributionMethod: 'unattributed', conversationId: null });
+      source = (await indexedSessions()).find(s => s.conversationId === null)!.id;
+    }
+    const exit = { completedAt: Date.now(), durationMs: 40, exitCode: 7 };
+    if (phase === 'before') { finish(exit); await flushRecorder(); }
+    const target = (await sessionForConversation('chat-b'))!;
+    if (phase === 'during') {
+      const write = store.recordProcessCall;
+      vi.spyOn(store, 'recordProcessCall').mockImplementation(async (id, event, admit) => {
+        if (id === target) finish(exit);
+        return write(id, event, admit);
+      });
+    }
+    await prove('chat-b', requestId);
+    await flushRecorder();
+    if (phase === 'after') { finish(exit); await flushRecorder(); }
+    expect(requestCorrelation(requestId)).toMatchObject({ sessionId: target, conversationId: 'chat-b' });
+    expect(await calls(source!)).toHaveLength(0);
+    const rows = await calls(target);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.call).toMatchObject({ callId: original!.callId, conversationId: 'chat-b',
+      process: { sessionId: '534', ...exit }, summary: { tone: 'bad' } });
+    expect(rows[0]?.call.providerSessionAnchor).toBeUndefined();
+  }
+);

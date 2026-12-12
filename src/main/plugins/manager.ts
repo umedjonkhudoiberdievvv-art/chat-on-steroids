@@ -29,6 +29,7 @@ export const STDIO_START_TIMEOUT_MS = 60_000;
 
 const REMOTE_RETRY_FIRST_MS = 10_000;
 const REMOTE_RETRY_MAX_MS = 300_000;
+const REMOTE_RETRY_MAX_ATTEMPTS = 8;
 const REMOTE_NETWORK_CODES = new Set([
   'ECONNREFUSED', 'ECONNRESET', 'EPIPE', 'ENETUNREACH', 'EHOSTUNREACH',
   'ENOTFOUND', 'EAI_AGAIN', 'ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_SOCKET',
@@ -164,11 +165,24 @@ export class PluginManager {
     this.reconnects.delete(id);
     if (pending && reason) logInfo(`Remote MCP plugin ${id}: reconnect canceled (${reason}).`);
   }
-  private scheduleReconnect(row: RecordEntry, reason: string): void {
+  private scheduleReconnect(row: RecordEntry, reason: string, completedAttempt = false): void {
     if (this.closing || !row.enabled || row.source.kind !== 'remote' ||
       row.status !== 'error' || !this.records.includes(row)) return;
     const previous = this.reconnects.get(row.id);
-    if (previous?.timer) return;
+    // An existing retry owns its slot while queued or connecting. Only that
+    // attempt's own failure may advance the budget and schedule another one.
+    if (previous && (previous.timer || !completedAttempt)) return;
+    // An outage gets a bounded connection/discovery recovery budget. Never
+    // renew it from an outstanding call on the old connection; only explicit
+    // lifecycle actions or a successfully restored connection start a new one.
+    if (previous && previous.failures >= REMOTE_RETRY_MAX_ATTEMPTS) {
+      const live = this.live.get(row.id);
+      if (live) live.retryBlocked = true;
+      this.cancelReconnect(row.id);
+      row.error = `Automatic reconnection stopped after ${REMOTE_RETRY_MAX_ATTEMPTS} attempts. Check the server and restart this plugin.`;
+      logWarn(`Remote MCP plugin ${row.id}: automatic reconnect exhausted (${reason}); restart required.`);
+      return;
+    }
     const failures = (previous?.failures ?? 0) + 1;
     const delay = Math.min(REMOTE_RETRY_MAX_MS, REMOTE_RETRY_FIRST_MS * 2 ** Math.min(failures - 1, 5));
     const pending: { failures: number; timer?: ReturnType<typeof setTimeout> } = { failures };
@@ -179,6 +193,13 @@ export class PluginManager {
         if (this.reconnects.get(row.id) !== pending || this.closing || !row.enabled ||
           row.status !== 'error' || !this.records.includes(row)) return;
         await this.connect(row, true);
+        // A replacement can close while its catalog is being saved. Its close
+        // handler cannot advance this in-flight slot. Only the original owner
+        // may now spend one more attempt, never a cancelled or newer recovery.
+        if (this.reconnects.get(row.id) === pending && !this.live.has(row.id)) {
+          this.scheduleReconnect(row, 'transport lost during catalog publication', true);
+          if (!this.reconnects.has(row.id)) this.changed(); // budget exhausted
+        }
       }).catch(() => undefined);
     }, delay);
     pending.timer.unref?.();
@@ -960,8 +981,15 @@ export class PluginManager {
         row.status = needsAuth ? 'needs-auth' : 'error';
         row.error = row.source.auth === 'oauth' ? needsAuth ? 'Sign in to connect this plugin.' : 'The OAuth server could not connect. Check its setup and try again.' : String(this.redact((e as Error).message)).slice(0, 600);
         const reason = row.status === 'error' && row.source.kind === 'remote' ? remoteConnectionFailure(e) : undefined;
-        if (reason) this.scheduleReconnect(row, reason);
+        if (reason) this.scheduleReconnect(row, reason, reconnect);
         else {
+          // A terminal discovery failure supersedes any still-running calls on
+          // the old transport. Let them finish, but never re-arm this outage.
+          const stale = reconnect ? this.live.get(row.id) : undefined;
+          if (stale) {
+            this.live.delete(row.id);
+            this.retireLive(row.id, stale);
+          }
           this.cancelReconnect(row.id);
           if (row.source.kind === 'remote')
             logWarn(`Remote MCP plugin ${row.id}: not retrying (${needsAuth ? 'authentication required' : e instanceof SdkHttpError ? `HTTP ${e.status}` : 'not a connection failure'}).`);

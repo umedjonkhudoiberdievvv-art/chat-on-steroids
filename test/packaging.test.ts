@@ -567,6 +567,18 @@ describe('cross-platform packaging targets', () => {
     expect(background).toBeGreaterThan(liveTheme);
   });
 
+  it('keeps generated updater metadata on the same fork as runtime release recovery', () => {
+    const builder = yamlFile('electron-builder.yml');
+    expect(builder.publish).toEqual({ provider: 'github', owner: 'umedjonkhudoiberdievvv-art', repo: 'chat-on-steroids' });
+    const repo = `${builder.publish.owner}/${builder.publish.repo}`;
+    const update = readFileSync(path.join(root, 'src', 'main', 'update.ts'), 'utf8');
+    const version = readFileSync(path.join(root, 'src', 'main', 'version.ts'), 'utf8');
+    const pack = readFileSync(path.join(root, 'scripts', 'package.mjs'), 'utf8');
+    expect(update).toContain(`const REPO = '${repo}'`);
+    expect(version).toContain(`https://github.com/${repo}/releases/download/`);
+    expect(pack).toMatch(/'--publish',\s*'never'/);
+  });
+
   it('uses Noble-compatible Linux packages and a FUSE-independent AppImage runtime', () => {
     const builder = yamlFile('electron-builder.yml');
     const pkg = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'));

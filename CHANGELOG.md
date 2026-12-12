@@ -9,6 +9,13 @@ The app and the browser extension in `extension/` are versioned together. **Relo
 extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
+
+## [2.1.65] — 2026-12-12
+
+- Preserve chat ownership, stored history and command completion when identity evidence arrives late.
+- Fix stale chat and project views, improve MCP and worker recovery, and protect scoped memory.
+- See the [release notes and evidence](docs/release-notes/v2.1.65.md).
+
 ## [2.1.61] — Durability and boundary fixes from the second audit
 A second review of the 2.1.60 tree closed the remaining Goal reply-ledger durability window, pinned text writes to the file the sandbox resolved, completed the IPC frame check and settled two background bridge tasks. No new feature; the list below is the complete set of changes.
 

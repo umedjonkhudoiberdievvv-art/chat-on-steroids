@@ -18757,6 +18757,89 @@ describe('the fresh chat the app opened', () => {
       .toMatchObject({ id: 'cmd-late', status: 'sent', conversationId: workerChat }));
   });
 
+  it.each([false, true])('diagnoses a missing worker row once without resending (late=%s)', async late => {
+    let release!: (value: unknown) => void;
+    const redeemed = new Promise(resolve => { release = resolve; });
+    const workerChat = '27272727-3838-4949-8a8a-909090909090';
+    let sends = 0, waits = 0, page!: JSDOM;
+    live = await harness('https://chatgpt.com/?clf=cmd-gap', {
+      redeem: () => redeemed,
+      command_step: () => ({ ok: true }),
+      ack: () => ({ ok: true })
+    }, (document, dom) => {
+      document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
+        sends++;
+        document.querySelector('#prompt-textarea')!.textContent = '';
+        page = dom;
+      });
+    }, false, true);
+    const harnessTimeout = (live.window as any).setTimeout;
+    (live.window as any).setTimeout = (fn: () => void, ms?: number) => {
+      if (ms === 40_000 && ++waits === 1) page.reconfigure({ url: 'https://chatgpt.com/c/' + workerChat });
+      if (ms === 40_000 && waits === 3) {
+        if (late) userTurn(live!.document, 'gap-worker-user', 'Private worker task', { sent: false });
+        else live!.advance(610_000);
+      }
+      return harnessTimeout(fn, ms);
+    };
+    release({ ok: true, command: { id: 'cmd-gap', type: 'worker', text: 'Private worker task', agent: 'worker-1',
+      expiresAt: (live.window as any).Date.now() + 90_000 } });
+    await vi.waitFor(() => expect(waits).toBe(3));
+    await settle(100);
+    expect(sends).toBe(1);
+    expect(live.sent.filter(m => m.type === 'ack').map(m => m.status)).toEqual(late ? ['sent'] : []);
+    const gaps = live.sent.filter(m => m.type === 'command_step' && m.step === 'worker-no-row');
+    expect(gaps).toHaveLength(1);
+    expect(JSON.stringify(gaps)).not.toContain(workerChat);
+    expect(JSON.stringify(gaps)).not.toContain('Private worker task');
+  });
+
+  it.each([
+    ['full', 2], ['unanswered', 2], ['refused', 1], ['journaled', 1], ['queued', 1], ['expired', 1], ['moved', 1]
+  ] as const)('worker ACK custody: %s, never resubmit the task', async (scenario, attempts) => {
+    let release!: (value: unknown) => void;
+    const redeemed = new Promise(resolve => { release = resolve; });
+    const workerChat = '28282828-3939-4a4a-8b8b-909090909090';
+    let sends = 0, acks = 0, retries = 0, page!: JSDOM;
+    live = await harness('https://chatgpt.com/?clf=cmd-custody', {
+      redeem: () => redeemed,
+      command_step: () => ({ ok: true }),
+      ack: () => {
+        if (++acks > 1) return { ok: true };
+        if (scenario === 'refused') return { ok: false, error: 'stale_document' };
+        if (scenario === 'queued') return { ok: true, queued: true };
+        if (scenario === 'journaled') return { ok: false, error: 'receipt_journal_full', pending: 1 };
+        if (scenario === 'full') return { ok: false, error: 'receipt_journal_full' };
+        return null;
+      }
+    }, (document, dom) => {
+      page = dom;
+      document.querySelector('[data-testid="send-button"]')!.addEventListener('click', () => {
+        sends++;
+        dom.reconfigure({ url: 'https://chatgpt.com/c/' + workerChat });
+        userTurn(document, 'custody-user', 'Custody worker task', { sent: false });
+      });
+    });
+    const harnessTimeout = (live.window as any).setTimeout;
+    (live.window as any).setTimeout = (fn: () => void, ms?: number) => {
+      if (acks === 1 && ms === 2_000) {
+        retries++;
+        if (scenario === 'expired') live!.advance(610_000);
+        if (scenario === 'moved') page.reconfigure({ url: 'https://chatgpt.com/c/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee' });
+      }
+      return harnessTimeout(fn, ms);
+    };
+    release({ ok: true, command: { id: 'cmd-custody', type: 'worker', text: 'Custody worker task', agent: 'worker-1' } });
+    await vi.waitFor(() => expect(acks).toBeGreaterThan(0));
+    await settle(100);
+    const reports = live.sent.filter(m => m.type === 'ack');
+    expect(sends).toBe(1);
+    expect(reports).toHaveLength(attempts);
+    expect(retries).toBe(['full', 'unanswered', 'expired', 'moved'].includes(scenario) ? 1 : 0);
+    expect(reports[0]).toMatchObject({ id: 'cmd-custody', status: 'sent', conversationId: workerChat, agent: 'worker-1' });
+    if (attempts === 2) expect(reports[1]).toEqual(reports[0]);
+  });
+
   // #1086 (2.1.41, VM at 370 MB free): ChatGPT accepted three workers' sends, but their hidden tabs
   // drew the new chat's first message only after the page's 40 s wait, and the pages gave up silently.
   it('keeps waiting for a worker\'s receipt that draws after the first 40 s, then reports it', async () => {

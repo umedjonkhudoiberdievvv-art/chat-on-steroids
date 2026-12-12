@@ -2,6 +2,13 @@ appId: com.chatonsteroids.app
 productName: Chat On Steroids
 copyright: MIT licensed
 
+# Keep generated updater metadata aligned with the fork's runtime release source.
+# Local package.mjs always passes --publish never; this does not publish artifacts.
+publish:
+  provider: github
+  owner: umedjonkhudoiberdievvv-art
+  repo: chat-on-steroids
+
 directories:
   output: release
   buildResources: build

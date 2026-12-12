@@ -2160,6 +2160,45 @@ describe('activity feed', () => {
     expect(liveConversations().some((entry) => entry.conversationId === conversationId)).toBe(true);
   });
 
+  it('preserves directly confirmed request ownership if its provisional provider key later conflicts', async () => {
+    await pair();
+    const { observeProviderSessionRequest, providerSessionConflicting } = await import('../src/main/session/correlation.js');
+    const providerKey = 'd4'.repeat(32);
+    const first = 'c016a102-48af-4a45-a117-f923314ec121', second = 'c016a103-48af-4a45-a117-f923314ec122';
+    const confirm = (conversationId: string, requestId: string) => request('POST', '/correlations', {
+      body: { conversationId, calls: [{ requestId, messageId: 'native-' + requestId }] }
+    });
+    const anchor = 'wfr_chatsync_anchor', exact = 'wfr_chatsync_exact', provisional = 'wfr_chatsync_provisional';
+    const other = 'wfr_chatsync_other';
+    const session = (await confirm(first, anchor)).body.sessionId;
+    expect(await observeProviderSessionRequest(anchor, providerKey)).toBe('known');
+    for (const id of [exact, provisional]) {
+      expect(await observeProviderSessionRequest(id, providerKey)).toBe('known');
+      expect(requestCorrelation(id)?.providerSessionAnchor).toBe(anchor);
+    }
+    expect((await confirm(second, exact)).body).toMatchObject({ complete: false, confirmed: [], conflicts: [exact] });
+    expect(requestCorrelation(exact)?.providerSessionAnchor).toBe(anchor);
+    expect((await confirm(first, exact)).body).toMatchObject({ complete: true, confirmed: [exact] });
+    await confirm(second, other);
+    await observeProviderSessionRequest(other, providerKey);
+    expect(providerSessionConflicting(providerKey)).toBe(true);
+    expect(requestCorrelation(provisional)).toBeNull();
+    expect(requestCorrelation(exact)).toMatchObject({ conversationId: first, sessionId: session, messageId: 'native-' + exact });
+    expect(requestCorrelation(exact)?.providerSessionAnchor).toBeUndefined();
+    expect((await confirm(second, exact)).body).toMatchObject({ complete: false, confirmed: [], conflicts: [exact] });
+    await flushDurable();
+    resetCorrelationRegistryForTests();
+    await restoreRequestCorrelations();
+    expect(requestCorrelation(provisional)).toBeNull();
+    expect(requestCorrelation(exact)).toMatchObject({ conversationId: first, sessionId: session });
+    await recordToolCall({ tool: 'read', args: {}, content: [], outcome: 'ok', durationMs: 1, startedAt: Date.now(), requestId: exact });
+    const calls = await readEvents(session, { kinds: ['tool_call'] });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.kind === 'tool_call' && calls[0].call).toMatchObject({
+      requestId: exact, conversationId: first, attribution: 'request_id'
+    });
+  });
+
   it('atomically registers and verifies a live request id against its chat before the MCP call is filed', async () => {
     await pair();
     const conversationId = '13131313-3535-5757-7979-919191919191';
@@ -11173,6 +11212,37 @@ describe('a worker whose chat starts after the app gave up on it', () => {
       expect(retiredWorkerForConversation(LATE_CHAT)).toMatchObject({ id: 'worker-1' });
       expect(swarmState().agents.filter(agent => agent.conversationId === LATE_CHAT)).toEqual([]);
       expect(primeReports().at(-1)).toMatch(/^\[worker-1 started late, outside the run\] .*tool calls are refused/);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('pins the late worker conversation across a failed receipt write', async () => {
+    vi.useFakeTimers();
+    try {
+      await pair();
+      spawn({ workers: [{ task: 'the only half' }], caller: { conversationId: PRIME_CHAT } });
+      const bootstrap = await redeem();
+      await vi.advanceTimersByTimeAsync(COMMAND_DEADLINE_MS + 1_000);
+      const destination = 'abababab-7788-4444-3333-222222222222';
+      const durable = await import('../src/main/durable.js');
+      const original = durable.writeDurableNow;
+      let fail = true;
+      const write = vi.spyOn(durable, 'writeDurableNow').mockImplementation(async (name, value) => {
+        const receipts = (value as { receipts?: Array<{ id: string }> })?.receipts;
+        if (fail && name === 'bridge-commands' && receipts?.some(row => row.id === bootstrap.id)) {
+          fail = false;
+          throw new Error('synthetic receipt write failure');
+        }
+        return original(name, value);
+      });
+      try {
+        expect((await ack(bootstrap.id, destination)).status).toBe(503);
+        expect(workerOne()).toMatchObject({ state: 'active', conversationId: destination });
+        const other = 'abababab-1199-4444-3333-222222222222';
+        expect(await ack(bootstrap.id, other)).toMatchObject({ status: 409, body: { error: 'receipt_conversation_changed' } });
+        expect(retiredWorkerForConversation(other)).toBeNull();
+        expect((await ack(bootstrap.id, destination)).body).toMatchObject({ committed: true, conversationId: destination });
+        expect(primeReports().filter(text => text.startsWith('[worker-1 started late]'))).toHaveLength(1);
+      } finally { write.mockRestore(); }
     } finally { vi.useRealTimers(); }
   });
 

@@ -85,7 +85,7 @@ import {
   DEFAULT_TTY,
   DEFAULT_WRITE_STDIN_YIELD_TIME_MS
 } from '../codex/unified-exec-constants.js';
-import { defaultUserShell, deriveExecArgs, getShellByModelProvidedPath, shlexJoin, withPosixPathPrefix } from '../codex/shell.js';
+import { getCommandShell, deriveExecArgs, shlexJoin, withPosixPathPrefix } from '../codex/shell.js';
 import {
   APPLY_PATCH_ARGUMENT_DESCRIPTION,
   APPLY_PATCH_DESCRIPTION,
@@ -822,10 +822,10 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
             }
           }
           const server = dir.remote;
-          const shell = server
-            ? SERVER_SHELL
-            : input.shell === undefined ? defaultUserShell() : getShellByModelProvidedPath(input.shell, dir.real, getConfig().commandAllowlist.enabled);
+          const commandAllowlist = getConfig().commandAllowlist;
+          const shell = server ? SERVER_SHELL : getCommandShell(input.shell, dir.real, commandAllowlist.enabled);
           if (!shell) {
+            if (input.shell === undefined) return fail('SHELL_NOT_FOUND: no trusted system shell is available. No command was run.');
             return fail(
               `SHELL_NOT_FOUND: the explicitly requested shell ${JSON.stringify(input.shell)} could not be resolved. ` +
                 'No command was run. Omit shell to use the configured default, or provide an existing recognised shell binary.'
@@ -834,7 +834,7 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
           // One preflight owns direct calls and code-mode children. It runs before command
           // normalization, patch interception, process-id allocation or process launch, and a
           // batch is admitted only after every user-authored command passes.
-          const policy = evaluateCommandAllowlist(getConfig().commandAllowlist, rawCommands, shell.shellType);
+          const policy = evaluateCommandAllowlist(commandAllowlist, rawCommands, shell.shellType);
           if (!policy.allowed) {
             const location = isBatch ? ` in command ${policy.commandIndex + 1}` : '';
             const reason = policy.kind === 'unmatched'
@@ -898,7 +898,7 @@ export function registerCoreTools(reg: SurfaceRegistrar): void {
             );
             return chained.cmd;
           });
-          if (getConfig().commandAllowlist.enabled) {
+          if (commandAllowlist.enabled) {
             const changed = normalizedCommands.findIndex((command, index) =>
               !commandHasSameArguments(policy.args[index]!, command, shell.shellType)
             );

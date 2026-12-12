@@ -129,6 +129,7 @@ import { initSharePage } from './share-page.js';
 import { initFeedbackDialog } from './feedback-dialog.js';
 import { createChatgptProjectPicker } from './chatgpt-project-picker.js';
 import { openRelatedFolders } from './related-folders-dialog.js';
+import { openProjectMemory } from './project-memory-dialog.js';
 import { initScheduleDialog } from './schedule-dialog.js';
 import { nextRunAfter, sameLocalDay, type ScheduleRepeat } from '../shared/schedule.js';
 import { localToolDetail, localToolMetric, localToolTitle } from './tool-titles.js';
@@ -185,6 +186,9 @@ let pressure = new Map<string, TokenPressure>();
 let sessionTotal = 0;
 let sessionPageCursor: { updatedAt: number; id: string } | null = null;
 let sessionPageLoading = false;
+// Only a successful catalog commit supersedes older in-flight sidebar reads.
+type CatalogHead = { ids: ReadonlySet<string>; edge: { updatedAt: number; id: string } | null };
+let catalogHead: CatalogHead | null = null;
 /** True after the user has explicitly paged beyond the newest page. */
 let loadedOlderSessions = false;
 /**
@@ -410,6 +414,14 @@ function projectMenuItems(id: string): RowMenuItem[] {
         if (project) void openRelatedFolders(api, project, message => toast(t(message)),
           // The project's own ⋯ button in the tree or the Inbox layout (CodeRabbit on #2092).
           () => rowMenuButton(`project:${id}`));
+      }
+    },
+    {
+      action: 'project-memory', icon: 'i-bookmark', label: () => t('Project memory…'),
+      title: () => t('Manage explicitly saved local facts for this project'),
+      run: () => {
+        const project = projects.find(row => row.id === id);
+        if (project) void openProjectMemory(api, project, message => toast(t(message)), () => rowMenuButton(`project:${id}`));
       }
     },
     // #1797: on unless this project or Settings turned it off; Settings wins, so the switch waits there.
@@ -1803,6 +1815,7 @@ async function readSessions(detail: 'reread' | 'changed' = 'reread'): Promise<vo
     fallbackToKeep = list.sessions.find(row => row.id === fallbackId) ?? fallbackToKeep;
     if (fallbackToKeep) selectedCatalogFallback = fallbackToKeep;
   }
+  catalogHead = { ids: present, edge: list.nextCursor ?? null };
   const fallbackWasDropped = fallbackId !== null && !present.has(fallbackId) && fallbackToKeep === null;
   // Once older pages have been requested, a hot refresh only replaces/updates the newest page.
   // Throwing the older rows away here would make scrolling history vanish every 400 ms while a
@@ -1881,22 +1894,39 @@ async function awaitCurrentSessionsLoad(): Promise<void> {
   await (sessionsLoadPromise ?? loadSessions());
 }
 
+/** A delayed page may fill older history, never override a newer binding or revive a removed row. */
+function mergeHistoryPage(requested: CatalogHead | null, rows: SessionSummary[], usage: Array<TokenPressure & { id: string }>): void {
+  const head = catalogHead;
+  if (head && head !== requested) {
+    const edge = head.edge;
+    if (!edge) return; // The newer catalog already covers every row.
+    rows = rows.filter(row => !head.ids.has(row.id) &&
+      (row.updatedAt < edge.updatedAt || (row.updatedAt === edge.updatedAt && row.id < edge.id)));
+    const kept = new Set(rows.map(row => row.id));
+    usage = usage.filter(entry => kept.has(entry.id));
+  }
+  mergeSessionRows(rows);
+  loadedOlderSessions = true;
+  for (const entry of usage) pressure.set(entry.id, entry);
+}
+
 async function loadMoreSessions(): Promise<void> {
   if (sessionPageLoading || !sessionPageCursor || sessions.length >= sessionTotal) return;
   sessionPageLoading = true;
   const cursor = sessionPageCursor;
+  const requested = catalogHead;
   try {
     const page = await run(api.listSessions({ cursor, limit: SESSION_PAGE_SIZE }));
     if (!page) return;
-    mergeSessionRows(page.sessions);
-    loadedOlderSessions = true;
-    sessionTotal = page.total;
-    sessionPageCursor = page.nextCursor;
-    blockedChats = new Set(page.blocked);
-    approvalChats = new Set(page.approval);
-    stoppedChats = new Set(page.recoveryStopped);
-    trustedChats = new Set(page.trusted ?? []);
-    for (const entry of page.pressure) pressure.set(entry.id, entry);
+    mergeHistoryPage(requested, page.sessions, page.pressure);
+    if (sessionPageCursor?.id === cursor.id && sessionPageCursor.updatedAt === cursor.updatedAt) sessionPageCursor = page.nextCursor;
+    if (requested === catalogHead) {
+      sessionTotal = page.total;
+      blockedChats = new Set(page.blocked);
+      approvalChats = new Set(page.approval);
+      stoppedChats = new Set(page.recoveryStopped);
+      trustedChats = new Set(page.trusted ?? []);
+    }
     paintSessions();
   } finally {
     sessionPageLoading = false;
@@ -1923,6 +1953,7 @@ async function loadProjectHistory(id: string): Promise<void> {
   state.failed = false;
   try {
     do {
+      const requested = catalogHead;
       const page = await run(api.listSessions({ projectId: id, limit: SESSION_PAGE_SIZE, ...(state.cursor ? { cursor: state.cursor } : {}) }));
       if (!page) {
         // The inbox's empty state says so and offers the read again, rather than "No chats yet.".
@@ -1933,10 +1964,7 @@ async function loadProjectHistory(id: string): Promise<void> {
       }
       state.asked = true;
       state.cursor = page.nextCursor ?? null;
-      mergeSessionRows(page.sessions);
-      // Rows older than the newest page are now held: refreshes must keep them, as after scrolling.
-      loadedOlderSessions = true;
-      for (const entry of page.pressure) pressure.set(entry.id, entry);
+      mergeHistoryPage(requested, page.sessions, page.pressure);
       paintSessions();
       // A page of workers shows nothing; read on while the project is open and still looks empty.
     } while (state.cursor && projectViewed(id) && !projectShowsChat(id));

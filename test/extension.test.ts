@@ -10,6 +10,7 @@
 import { promises as fs, readFileSync } from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
+import { JSDOM } from 'jsdom';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 
 const { APP_VERSION, BRIDGE_PROTOCOL } = await import('../src/main/version.js');
@@ -2903,6 +2904,33 @@ describe('active agent tab discard protection', () => {
     }
   });
 
+  it('does not hold a worker ACK behind a pending receipt diagnostic', async () => {
+    const gaps: unknown[] = [], acks: unknown[] = [], work: Promise<unknown>[] = [];
+    let release = () => {};
+    const worker = loadWorker({ local: new FakeStorageArea(paired), session: new FakeStorageArea(),
+      fetch: async (input, init = {}) => {
+        const route = new URL(input).pathname, body = JSON.parse(String(init.body || '{}'));
+        if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (route === '/commands/step') {
+          gaps.push(body);
+          return new Promise(resolve => { release = () => resolve(response(200, { ok: true })); });
+        }
+        if (route === '/commands/ack') acks.push(body);
+        return response(200, { ok: true, committed: true });
+      } });
+    await worker.registerTab(41);
+    const identity = { id: 'cmd-gap', client: 'doc-1' };
+    const receipt = { ...identity, status: 'sent', conversationId: '28282828-3939-4a4a-8b8b-909090909090', agent: 'worker-1' };
+    try {
+      work.push(worker.send({ type: 'command_step', ...identity, step: 'worker-no-row',
+        text: 'not forwarded', modelSelection: { pageText: 'not forwarded' } }, 41));
+      await vi.waitFor(() => expect(gaps).toHaveLength(1));
+      work.push(worker.send({ type: 'ack', ...receipt }, 41));
+      await vi.waitFor(() => expect(acks).toEqual([receipt]));
+      expect(gaps).toEqual([{ ...identity, step: 'worker-no-row' }]);
+    } finally { release(); await Promise.allSettled(work); }
+  });
+
   it('coalesces model diagnostics without delaying a resume permit or command ACK', async () => {
     const reports: any[] = [], critical: string[] = [], work: Promise<unknown>[] = [];
     let release = () => {};
@@ -4919,6 +4947,36 @@ describe('extension observation journal', () => {
 
     await worker.closeTab(1);
     expect(worker.alarmClear).not.toHaveBeenCalledWith('clf-bridge-drain');
+  });
+
+  it.each(['owner', 'conversation', 'worker', 'status', 'same'])('keeps the queued worker ACK across a replay (%s)', async change => {
+    const local = new FakeStorageArea({ port: 8765, token: 'paired-token' }), session = new FakeStorageArea();
+    const reports: unknown[] = [];
+    const worker = loadWorker({ local, session, fetch: async (input, init = {}) => {
+      const route = new URL(input).pathname;
+      if (route === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (route === '/commands/ack') {
+        reports.push(JSON.parse(String(init.body)));
+        return response(503, { error: 'temporarily_unavailable' });
+      }
+      return response(200, { ok: true, repairs: [] });
+    } });
+    const receipt = { id: 'cmd-owner', status: 'sent', agent: 'worker-1', client: 'doc-1',
+      conversationId: '28282828-3939-4a4a-8b8b-909090909090' };
+    await worker.send({ type: 'ack', ...receipt });
+    expect(local.data.commandAckOutbox).toMatchObject([receipt]);
+    const other = { ...receipt };
+    if (change === 'owner') other.client = 'doc-2';
+    if (change === 'conversation') other.conversationId = '11111111-2222-4333-8444-555555555555';
+    if (change === 'worker') other.agent = 'worker-2';
+    if (change === 'status') other.status = 'failed';
+    const replay = await worker.send({ type: 'ack', ...other });
+    expect(local.data.commandAckOutbox).toMatchObject([receipt]);
+    expect(session.data.commandAckOutbox).toMatchObject([receipt]);
+    expect(reports.length).toBeGreaterThan(0);
+    for (const report of reports) expect(report).toEqual(receipt);
+    if (change === 'same') expect(replay).toMatchObject({ pending: 1 });
+    else expect(replay).toMatchObject({ ok: false, status: 409, error: 'conflicting_command_receipt' });
   });
 
   it('durably retries a lost command ACK after the service worker restarts', async () => {
@@ -7232,5 +7290,391 @@ describe('activity push wakes over /wake', () => {
     resolveDelayedQuery!([{ id: 99, url: `https://chatgpt.com/c/${convB}` }]);
     await advanceClock(400);
     expect(worker.tabsSendMessage).not.toHaveBeenCalled();
+  });
+});
+
+describe('one bounded Retry for a submitted turn that never answers (D9)', () => {
+  const inputId = '11111111-2222-4333-8444-555555555555';
+  const chat = 'aaaaaaaa-1111-4222-8333-444444444444';
+  const questionId = 'msg-question-1';
+  const paired = { port: 8765, token: 'paired-token' };
+
+  function fakeClock() {
+    let now = 1_000_000;
+    let nextTimerId = 1;
+    const timers = new Map<number, { due: number; fn: () => void }>();
+    const FakeDate = class extends Date {
+      constructor(...args: unknown[]) {
+        if (args.length === 0) super(now);
+        else super(...(args as [number]));
+      }
+      static override now() { return now; }
+    } as unknown as DateConstructor;
+    const setTimeoutFn = ((fn: () => void, ms = 0) => {
+      const id = nextTimerId++;
+      timers.set(id, { due: now + Math.max(0, ms), fn });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    }) as typeof setTimeout;
+    const clearTimeoutFn = ((id: ReturnType<typeof setTimeout>) => { timers.delete(id as unknown as number); }) as typeof clearTimeout;
+    const advance = async (ms: number) => {
+      now += ms;
+      for (const [id, entry] of [...timers.entries()].sort((a, b) => a[1].due - b[1].due)) {
+        if (entry.due <= now && timers.delete(id)) entry.fn();
+      }
+      for (let turn = 0; turn < 8; turn += 1) await Promise.resolve();
+    };
+    return { clock: { Date: FakeDate, setTimeout: setTimeoutFn, clearTimeout: clearTimeoutFn }, advance };
+  }
+
+  function workerWithRetry(probeResult: () => unknown, options: {
+    sessionSeed?: Record<string, unknown>;
+    sendingIds?: () => string[];
+  } = {}) {
+    const { clock, advance } = fakeClock();
+    const session = new FakeStorageArea({ inputOpenings: { [inputId]: { tab: 5, stage: 'ready', conversationId: chat } },
+      ...(options.sessionSeed || {}) });
+    const worker = loadWorker({
+      local: new FakeStorageArea(paired),
+      session,
+      clock,
+      tabsQuery: async () => [{ id: 5, url: `https://chatgpt.com/c/${chat}` }],
+      tabsGet: async () => ({ id: 5, url: `https://chatgpt.com/c/${chat}` }),
+      fetch: async (input: string) => {
+        const url = new URL(input);
+        if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (url.pathname === '/status') return response(200, { ok: true, repairs: [], inputs: [],
+          inputOpeningIds: [inputId], inputSendingIds: options.sendingIds ? options.sendingIds() : [inputId] });
+        return response(200, { ok: true, data: { ok: true } });
+      }
+    });
+    worker.scriptingExecuteScript.mockImplementation(async () => [{ result: probeResult() }]);
+    // The same maintenance pass also asks ChatGPT's session endpoint; only calls that carry
+    // the Retry probe's own arguments belong to this recovery.
+    const retryCalls = () => worker.scriptingExecuteScript.mock.calls
+      .filter((call: unknown[]) => Array.isArray((call[0] as { args?: unknown[] })?.args));
+    return { worker, advance, retryCalls, clock, session };
+  }
+
+  async function submit(worker: ReturnType<typeof loadWorker>) {
+    await worker.registerTab(5, 'doc-5');
+    await worker.send({ type: 'desktop_input', id: inputId, conversationId: chat, ack: true,
+      messageId: questionId, owner: '5:doc-5:0' }, 5, 'doc-5');
+  }
+
+  it("clicks ChatGPT's own Retry once, on the receipt's exact question and document", async () => {
+    const { worker, advance, retryCalls } = workerWithRetry(() => ({ clicked: true }));
+    await submit(worker);
+    // First maintenance pass only arms the delay: nothing is read from the page yet.
+    await worker.fireAlarm();
+    expect(retryCalls()).toHaveLength(0);
+    await advance(31_000);
+    await worker.fireAlarm();
+    expect(retryCalls()).toHaveLength(1);
+    const call = retryCalls()[0]![0] as { target: unknown; args: unknown };
+    expect(call.target).toEqual({ tabId: 5, documentIds: ['doc-5'] });
+    expect(call.args).toEqual([questionId]);
+    // The one click is spent for this input: later passes never press Retry again.
+    await advance(31_000);
+    await worker.fireAlarm();
+    expect(retryCalls()).toHaveLength(1);
+    // A replayed Send receipt (the page repeats its ACK when a reply was lost) is the same
+    // send, not a new one: it must not arm a second click.
+    await worker.send({ type: 'desktop_input', id: inputId, conversationId: chat, ack: true,
+      messageId: questionId, owner: '5:doc-5:0' }, 5, 'doc-5');
+    await advance(31_000);
+    await worker.fireAlarm();
+    expect(retryCalls()).toHaveLength(1);
+  });
+
+  it('stops probing at its deadline instead of looping on a page without the control', async () => {
+    const { worker, advance, retryCalls } = workerWithRetry(() => ({ reason: 'no-retry' }));
+    await submit(worker);
+    await worker.fireAlarm();
+    for (let pass = 0; pass < 5; pass += 1) {
+      await advance(31_000);
+      await worker.fireAlarm();
+    }
+    // Probes at +31 s and +62 s; +93 s is past the 75 s deadline, so it stops there.
+    expect(retryCalls()).toHaveLength(2);
+  });
+
+  it('does nothing without the page Send receipt: an older turn is never retried', async () => {
+    const { worker, advance, retryCalls } = workerWithRetry(() => ({ clicked: true }));
+    await worker.registerTab(5, 'doc-5');
+    await worker.fireAlarm();
+    await advance(31_000);
+    await worker.fireAlarm();
+    expect(retryCalls()).toHaveLength(0);
+  });
+
+  it('never retries an already-answered request when its ACK repeats', async () => {
+    const { worker, advance, retryCalls } = workerWithRetry(() => ({ clicked: true }));
+    await submit(worker);
+    // The answer is delivered: this request is processed and must never be resent.
+    await worker.send({ type: 'desktop_input', id: inputId, conversationId: chat, response: 'answer', owner: '5:doc-5:0' }, 5, 'doc-5');
+    // A late repeated ACK (the page retries it when a reply is lost) must not re-arm.
+    await worker.send({ type: 'desktop_input', id: inputId, conversationId: chat, ack: true,
+      messageId: questionId, owner: '5:doc-5:0' }, 5, 'doc-5');
+    await advance(31_000);
+    await worker.fireAlarm();
+    await advance(31_000);
+    await worker.fireAlarm();
+    expect(retryCalls()).toHaveLength(0);
+  });
+
+  it('a cancelled input stays cancelled when the app lists it again and the ACK repeats', async () => {
+    let sendingNow = true;
+    const { worker, advance, retryCalls } = workerWithRetry(() => ({ clicked: true }),
+      { sendingIds: () => sendingNow ? [inputId] : [] });
+    await submit(worker);
+    await worker.fireAlarm();
+    sendingNow = false;
+    await advance(31_000);
+    await worker.fireAlarm();
+    // The app lists it once more (a stale snapshot) and the page repeats its ACK:
+    // neither may resurrect the one Retry for a cancelled request.
+    sendingNow = true;
+    await worker.send({ type: 'desktop_input', id: inputId, conversationId: chat, ack: true,
+      messageId: questionId, owner: '5:doc-5:0' }, 5, 'doc-5');
+    await advance(31_000);
+    await worker.fireAlarm();
+    await advance(31_000);
+    await worker.fireAlarm();
+    expect(retryCalls()).toHaveLength(0);
+  });
+
+  it('does not retry when the tab now represents a different conversation', async () => {
+    const other = 'bbbbbbbb-2222-4333-8444-666666666666';
+    const { worker, advance, retryCalls } = workerWithRetry(() => ({ clicked: true }),
+      { sessionSeed: { tabConversations: { '5': other } } });
+    await submit(worker);
+    await worker.fireAlarm();
+    await advance(31_000);
+    await worker.fireAlarm();
+    expect(retryCalls()).toHaveLength(0);
+  });
+
+  it('a repeated ACK from a new document after navigation does not arm a second Retry', async () => {
+    const { worker, advance, retryCalls } = workerWithRetry(() => ({ clicked: true }));
+    await submit(worker);
+    await worker.fireAlarm();
+    await advance(31_000);
+    await worker.fireAlarm();
+    expect(retryCalls()).toHaveLength(1);
+    // The same submitted message, re-ACKed from the document a reload/navigation left
+    // behind: the spent click belongs to the input, not to the old document element.
+    await worker.registerTab(5, 'doc-5-new');
+    await worker.send({ type: 'desktop_input', id: inputId, conversationId: chat, ack: true,
+      messageId: questionId, owner: '5:doc-5-new:0' }, 5, 'doc-5-new');
+    await advance(31_000);
+    await worker.fireAlarm();
+    await advance(31_000);
+    await worker.fireAlarm();
+    expect(retryCalls()).toHaveLength(1);
+  });
+
+  it('a spent Retry stays spent across a service-worker restart', async () => {
+    const first = workerWithRetry(() => ({ clicked: true }));
+    await submit(first.worker);
+    await first.worker.fireAlarm();
+    await first.advance(31_000);
+    await first.worker.fireAlarm();
+    expect(first.retryCalls()).toHaveLength(1);
+    // A fresh worker lifetime over the same session storage (Chrome stopped the old
+    // one, as it does after seconds of idling — well inside the Retry window).
+    const restarted = loadWorker({
+      local: new FakeStorageArea(paired),
+      session: first.session,
+      clock: first.clock,
+      tabsQuery: async () => [{ id: 5, url: `https://chatgpt.com/c/${chat}` }],
+      tabsGet: async () => ({ id: 5, url: `https://chatgpt.com/c/${chat}` }),
+      fetch: async (input: string) => {
+        const url = new URL(input);
+        if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (url.pathname === '/status') return response(200, { ok: true, repairs: [], inputs: [],
+          inputOpeningIds: [inputId], inputSendingIds: [inputId] });
+        return response(200, { ok: true, data: { ok: true } });
+      }
+    });
+    restarted.scriptingExecuteScript.mockImplementation(async () => [{ result: { clicked: true } }]);
+    const restartedRetryCalls = () => restarted.scriptingExecuteScript.mock.calls
+      .filter((call: unknown[]) => Array.isArray((call[0] as { args?: unknown[] })?.args));
+    await restarted.registerTab(5, 'doc-5');
+    // The page repeats its ACK after the restart because its reply was lost with the
+    // old worker. That is the same send, and its one Retry is already spent.
+    await restarted.send({ type: 'desktop_input', id: inputId, conversationId: chat, ack: true,
+      messageId: questionId, owner: '5:doc-5:0' }, 5, 'doc-5');
+    await first.advance(31_000);
+    await restarted.fireAlarm();
+    await first.advance(31_000);
+    await restarted.fireAlarm();
+    expect(restartedRetryCalls()).toHaveLength(0);
+  });
+});
+
+describe('the page half of the Retry recovery', () => {
+  function probePage(html: string) {
+    const start = backgroundSource.indexOf('function clickOwnRetryOnce(');
+    const source = backgroundSource.slice(start, backgroundSource.indexOf('\n}\n', start) + 3);
+    const dom = new JSDOM(`<!doctype html><body>${html}</body>`, { runScripts: 'outside-only' });
+    // jsdom has no layout: without this every element would look invisible.
+    (dom.window.Element.prototype as unknown as { getClientRects: () => { length: number } }).getClientRects = () => ({ length: 1 });
+    const probe = dom.window.eval(`(${source})`) as (receipt: string) => { clicked?: boolean; reason?: string };
+    return { dom, probe };
+  }
+  const question = '<article data-message-author-role="user" data-message-id="msg-question-1">do it</article>';
+  const notice = (button = 'Повторить') =>
+    `<div class="error-card"><p>Учетная запись сменилась. Отправьте сообщение еще раз.</p><button>${button}</button></div>`;
+
+  it('clicks the Retry beside the notice once, and remembers that control', () => {
+    const { dom, probe } = probePage(`<main>${question}${notice()}</main>`);
+    const button = dom.window.document.querySelector('button')!;
+    const clicks = vi.fn();
+    button.addEventListener('click', clicks);
+    expect(probe('msg-question-1')).toEqual({ clicked: true });
+    expect(clicks).toHaveBeenCalledTimes(1);
+    expect(probe('msg-question-1')).toEqual({ reason: 'already-clicked' });
+    expect(clicks).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses when the newest question is not the one the Send receipt named', () => {
+    const { dom, probe } = probePage(`<main>${question}${notice()}</main>`);
+    const clicks = vi.fn();
+    dom.window.document.querySelector('button')!.addEventListener('click', clicks);
+    expect(probe('msg-other')).toEqual({ reason: 'question-mismatch' });
+    expect(clicks).not.toHaveBeenCalled();
+  });
+
+  it('refuses while ChatGPT still shows a Stop control', () => {
+    const { dom, probe } = probePage(`<main>${question}${notice()}<button>Stop generating</button></main>`);
+    const clicks = vi.fn();
+    dom.window.document.querySelector('button')!.addEventListener('click', clicks);
+    expect(probe('msg-question-1')).toEqual({ reason: 'streaming' });
+    expect(clicks).not.toHaveBeenCalled();
+  });
+
+  it('never touches an older error card above the newest question', () => {
+    const { dom, probe } = probePage(`<main>${notice()}${question}</main>`);
+    const clicks = vi.fn();
+    dom.window.document.querySelector('button')!.addEventListener('click', clicks);
+    expect(probe('msg-question-1')).toEqual({ reason: 'no-retry' });
+    expect(clicks).not.toHaveBeenCalled();
+  });
+
+  it('ignores the extension own overlay', () => {
+    const { dom, probe } = probePage(`<main>${question}<div class="clf-stream">${notice()}</div></main>`);
+    const clicks = vi.fn();
+    dom.window.document.querySelector('button')!.addEventListener('click', clicks);
+    expect(probe('msg-question-1')).toEqual({ reason: 'no-retry' });
+    expect(clicks).not.toHaveBeenCalled();
+  });
+
+  it('forbids Retry when the newest question carries no message id at all', () => {
+    const unproven = '<article data-message-author-role="user">do it</article>';
+    const { dom, probe } = probePage(`<main>${unproven}${notice()}</main>`);
+    const clicks = vi.fn();
+    dom.window.document.querySelector('button')!.addEventListener('click', clicks);
+    // Absence of identity is not permission: only a proven match may be retried.
+    expect(probe('msg-question-1')).toEqual({ reason: 'question-unproven' });
+    expect(clicks).not.toHaveBeenCalled();
+  });
+
+  it('forbids Retry when the receipt names no message id', () => {
+    const { dom, probe } = probePage(`<main>${question}${notice()}</main>`);
+    const clicks = vi.fn();
+    dom.window.document.querySelector('button')!.addEventListener('click', clicks);
+    expect(probe('')).toEqual({ reason: 'question-unproven' });
+    expect(probe(undefined as unknown as string)).toEqual({ reason: 'question-unproven' });
+    expect(clicks).not.toHaveBeenCalled();
+  });
+
+  it('reads one label source, so a Retry repeated in every source still matches', () => {
+    const repeated = '<div class="error-card"><p>Учетная запись сменилась. Отправьте сообщение еще раз.</p>' +
+      '<button aria-label="Retry">Retry</button></div>';
+    const { dom, probe } = probePage(`<main>${question}${repeated}</main>`);
+    const clicks = vi.fn();
+    dom.window.document.querySelector('button')!.addEventListener('click', clicks);
+    expect(probe('msg-question-1')).toEqual({ clicked: true });
+    expect(clicks).toHaveBeenCalledTimes(1);
+  });
+
+  it('still refuses while streaming when Stop repeats its label in every source', () => {
+    const stop = '<button aria-label="Stop generating">Stop generating</button>';
+    const { dom, probe } = probePage(`<main>${question}${notice()}${stop}</main>`);
+    const clicks = vi.fn();
+    dom.window.document.querySelector('button')!.addEventListener('click', clicks);
+    expect(probe('msg-question-1')).toEqual({ reason: 'streaming' });
+    expect(clicks).not.toHaveBeenCalled();
+  });
+});
+
+describe('a repeated Send receipt', () => {
+  const conversationId = '11111111-1111-4111-8111-111111111111';
+  const inputId = '22222222-2222-4222-8222-222222222222';
+
+  /**
+   * The page repeats its ACK whenever the worker's reply is lost. Posted again, an ACK
+   * the app already accepted comes back 409 `input_not_pending`, and the page then
+   * treats a send that did happen as failed. The confirmed receipt is remembered, so
+   * the repeat is answered without a second request.
+   */
+  async function fixture() {
+    const local = new FakeStorageArea({ port: 8765, token: 'paired-token' });
+    const session = new FakeStorageArea();
+    const acks: Array<Record<string, unknown>> = [];
+    const fetch = vi.fn(async (input: string, init: Record<string, unknown> = {}) => {
+      const url = new URL(input);
+      if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+      if (url.pathname === '/input/ack') {
+        const body = JSON.parse(String(init.body));
+        acks.push(body);
+        // Acknowledged once. Anything asked again is already done.
+        return acks.length === 1 ? response(200, { ok: true }) : response(409, { error: 'input_not_pending' });
+      }
+      return response(404, {});
+    });
+    const worker = loadWorker({ local, session, fetch,
+      tabsGet: async (tabId: number) => ({ id: tabId, url: `https://chatgpt.com/c/${conversationId}` }) });
+    await worker.navigateTab(7, `https://chatgpt.com/c/${conversationId}`);
+    const registered = await worker.registerTab(7);
+    expect(registered.ok).toBe(true);
+    const ack = { type: 'desktop_input', id: inputId, conversationId, messageId: 'message-1',
+      owner: `7:${registered.documentId}:${registered.navigationEpoch ?? 0}`, ack: true };
+    return { worker, acks, ack, documentId: registered.documentId as string, local, session };
+  }
+
+  it('is answered from the confirmed record, never posted twice', async () => {
+    const { worker, acks, ack, documentId } = await fixture();
+    expect(await worker.send(ack, 7, documentId)).toMatchObject({ ok: true, data: { ok: true } });
+    expect(await worker.send(ack, 7, documentId)).toMatchObject({ ok: true, data: { ok: true } });
+    expect(acks).toEqual([{ id: inputId, owner: ack.owner, conversationId, messageId: 'message-1' }]);
+  });
+
+  it('stays answered after the service worker restarts', async () => {
+    const { worker, acks, ack, documentId, local, session } = await fixture();
+    expect(await worker.send(ack, 7, documentId)).toMatchObject({ ok: true });
+    // Chrome stopped the worker between the reply and the page's retry. Asked again,
+    // the app would answer 409: it is already acknowledged.
+    const repeated: Array<Record<string, unknown>> = [];
+    const restarted = loadWorker({ local, session,
+      fetch: async (input: string, init: Record<string, unknown> = {}) => {
+        const url = new URL(input);
+        if (url.pathname === '/hello') return response(200, { app: 'chat-on-steroids', paired: true });
+        if (url.pathname === '/input/ack') { repeated.push(JSON.parse(String(init.body))); return response(409, { error: 'input_not_pending' }); }
+        return response(404, {});
+      },
+      tabsGet: async (tabId: number) => ({ id: tabId, url: `https://chatgpt.com/c/${conversationId}` }) });
+    expect((await restarted.registerTab(7, documentId)).ok).toBe(true);
+    expect(await restarted.send(ack, 7, documentId)).toMatchObject({ ok: true, data: { ok: true } });
+    expect(repeated).toEqual([]);
+    expect(acks).toHaveLength(1);
+  });
+
+  it('does not mask a different receipt for the same input', async () => {
+    const { worker, ack, documentId } = await fixture();
+    expect(await worker.send(ack, 7, documentId)).toMatchObject({ ok: true });
+    // Same input, different message: a conflict, not a repeat.
+    const other = await worker.send({ ...ack, messageId: 'message-2' }, 7, documentId);
+    expect(other?.ok).not.toBe(true);
   });
 });

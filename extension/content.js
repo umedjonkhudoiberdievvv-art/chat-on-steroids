@@ -12879,14 +12879,17 @@
       return true;
     };
     let acceptedBootstrap = null;
+    let receiptGap = 'worker-no-route';
     const bootstrapConversation = () => {
       const found = CLF_DOM.conversationId();
+      receiptGap = found ? 'worker-route-conflict' : 'worker-no-route';
       if (!found || (conversationId && conversationId !== found) ||
           (acceptedBootstrap && (acceptedBootstrap.conversationId !== found || acceptedBootstrap.epoch !== epoch))) return null;
       // The Send request can name the exact user message before ChatGPT mounts the opening
       // question. That receipt is already tied to the app-authorized native click and this
       // destination route, so do not wait for a potentially huge Markdown bubble to hydrate.
       if (!acceptedBootstrap) {
+        receiptGap = 'worker-no-row';
         const message = CLF_DOM.messages().find(message => message.role === 'user' &&
           matchesSubmittedBootstrap(message, boot.text));
         if (!message) return null;
@@ -13011,10 +13014,17 @@
     // Keep an already proved receipt's Goal recovery hint even if reporting expires here.
     if (earlyResume) rememberResumeGoalPending(earlyResume, boot.id);
     let found = earlyResume;
+    let gapReported = false;
     while (!found && reportingBootstrap()) {
       found = await waitPageView(bootstrapConversation, reportingBootstrap,
         boot.type === 'worker' ? 40000 : Math.min(40000, commandWaitMs(40000, 2_000)));
       if (boot.type !== 'worker' || !alive || Date.now() >= reportBy) break;
+      // One observation after the first empty receipt wait; never a stage or a Send.
+      // Do not consume an expiresAt reply, include page data, or delay a late receipt.
+      if (!found && !gapReported && reportingBootstrap()) {
+        gapReported = true;
+        void ask({ type: 'command_step', id: boot.id, client: RUN_ID, step: receiptGap }).catch(() => undefined);
+      }
     }
     if (!found || !reportingBootstrap()) return;
     if (boot.type === 'resume') {
@@ -13047,13 +13057,17 @@
     }
     const report = { type: 'ack', id: boot.id, status: 'sent', conversationId: found, agent, client: RUN_ID };
     let acknowledged = await ask(report);
-    // No answer means the extension's worker did not take it (stopped or restarting), not a refusal:
-    // nothing reached its durable outbox, so the report is sent again. A duplicate is harmless; both
-    // the outbox and the app keep one answer per command.
-    for (let wait = 2_000; !acknowledged && boot.type === 'worker' && alive && reportingBootstrap() && Date.now() < reportBy;
-      wait = Math.min(wait * 2, 30_000)) {
+    // A missing reply or the worker's pre-custody "journal full" result leaves this
+    // exact receipt with the page. Once journaled, drainCommandAcks owns retries
+    // (its replies carry pending); do not replay a refusal or the original Submit.
+    const needsAck = () => !acknowledged || (acknowledged.ok === false &&
+      acknowledged.error === 'receipt_journal_full' && acknowledged.pending === undefined && acknowledged.status === undefined);
+    const canRetryAck = () => boot.type === 'worker' && alive && reportingBootstrap() && Date.now() < reportBy;
+    for (let wait = 2_000; needsAck() && canRetryAck(); wait = Math.min(wait * 2, 30_000)) {
       await new Promise(resolve => setTimeout(resolve, wait));
-      acknowledged = await ask(report);
+      // A suspended tab may wake on a different route or outside the receipt window.
+      if (!canRetryAck()) break;
+      acknowledged = await ask(report, canRetryAck);
     }
     await publishBootstrapSelection(found);
     await clearAcknowledgedBootstrap(acknowledged);

@@ -78,14 +78,17 @@ export function createWorkspaceDocks(host: HTMLElement) {
   resize.setAttribute('aria-orientation', 'horizontal');
   ui(resize, 'aria-label', () => t('Terminal height'));
   const heightKey = 'chat-on-steroids.bottom-panel-height';
+  // The height last applied. A resize while the dock is hidden has no offsetHeight to read, so it
+  // restores this, not the height the window happened to start with.
+  let saved = 250;
+  try { saved = Number(localStorage.getItem(heightKey)) || 250; } catch { /* optional */ }
   const setHeight = (height: number, save = false): void => {
     const next = Math.round(Math.max(130, Math.min(window.innerHeight * .65, height)));
+    saved = next;
     app.style.setProperty('--terminal-height', `${next}px`);
     resize.setAttribute('aria-valuenow', String(next));
     if (save) try { localStorage.setItem(heightKey, String(next)); } catch { /* optional */ }
   };
-  let saved = 250;
-  try { saved = Number(localStorage.getItem(heightKey)) || 250; } catch { /* optional */ }
   setHeight(saved);
   let drag: { id: number; y: number; height: number } | null = null;
   resize.addEventListener('pointerdown', event => {

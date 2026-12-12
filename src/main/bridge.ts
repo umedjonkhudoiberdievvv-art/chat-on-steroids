@@ -576,6 +576,9 @@ const COMMAND_STEPS = ['revival-waiting', 'revival-busy', 'revival-draft', 'revi
 /** Steps a wake reports while it waits, before redeeming. `revival-waiting` is what older pages send. */
 const REVIVAL_WAIT_STEPS = new Set<string>(['revival-waiting', 'revival-busy', 'revival-draft', 'revival-editor']);
 type CommandStep = typeof COMMAND_STEPS[number];
+// Receipt gaps are diagnostic only: not COMMAND_STEPS, never renewed progress.
+const WORKER_RECEIPT_GAPS = new Set<string>(['worker-no-route', 'worker-route-conflict', 'worker-no-row']);
+const observedWorkerGaps = new WeakSet<Command>();
 /**
  * How long an automatic handoff's page may stay at one step before it types anything. Choosing
  * the model takes seconds; this leaves room for a throttled background tab.
@@ -4277,14 +4280,24 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return held !== null && held.conversationId !== id;
     });
     const blocked = new Set(conflicts);
-    const unresolved = calls.filter((call) => call.requestId && !blocked.has(call.requestId) && requestCorrelation(call.requestId) === null);
+    // A provider-session alias is provisional, even when the chat already agrees.
+    // Let the recorder upgrade it to this exact page proof before acknowledging;
+    // a later conflict on the provider key must not erase a confirmed request.
+    const unresolved = calls.filter((call) => {
+      if (!call.requestId || blocked.has(call.requestId)) return false;
+      const owner = requestCorrelation(call.requestId);
+      return owner === null || (owner.conversationId === id && Boolean(owner.providerSessionAnchor));
+    });
     const observations: ChatObservation[] = unresolved.length > 0
       ? [{ kind: 'tool_evidence', time: Date.now(), calls: unresolved }]
       : [];
     // Even an already-confirmed mapping must ensure/reuse the chat session, matching /events'
     // first-observation semantics and making this one atomic operation from the page's view.
     const sessionId = await recordRequestEvidence(id, observations);
-    const confirmed = requestIds.filter((requestId) => requestCorrelation(requestId)?.conversationId === id);
+    const confirmed = requestIds.filter((requestId) => {
+      const owner = requestCorrelation(requestId);
+      return owner?.conversationId === id && !owner.providerSessionAnchor;
+    });
     return json(res, 200, {
       ok: true,
       conversationId: id,
@@ -6291,6 +6304,16 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const command = commands.find(entry => entry.id === body['id']);
     // A wake reports its wait before it redeems, so it has no owner yet; every later step needs one.
     const allowed = step && REVIVAL_WAIT_STEPS.has(step) ? command?.owner === null : command?.owner != null && command.owner === body['client'];
+    if (typeof body.step === 'string' && WORKER_RECEIPT_GAPS.has(body.step)) {
+      if (!allowed || command?.spec.type !== 'worker' || command.progress?.step !== 'sending') {
+        return json(res, 200, { ok: false }, origin);
+      }
+      if (!observedWorkerGaps.has(command)) {
+        observedWorkerGaps.add(command);
+        logInfo(`bridge: ${specKey(command.spec)} awaiting worker receipt: ${body.step}`);
+      }
+      return json(res, 200, { ok: true }, origin);
+    }
     if ((!step && !diagnosticOnly) || !command || !allowed) return json(res, 200, { ok: false }, origin);
     if (diagnosticOnly && (!command.progress?.step || REVIVAL_WAIT_STEPS.has(command.progress.step))) return json(res, 200, { ok: false }, origin);
     // Telemetry returns before execution progress can renew any deadline.
@@ -13348,7 +13371,7 @@ type AckStatus = 'sent' | 'failed';
  * receipt counts. In memory and bounded: after a restart a late receipt is refused as before.
  */
 type WorkerCommandSpec = Extract<CommandSpec, { type: 'worker' }>;
-interface LateStartCandidate { client: string; spec: WorkerCommandSpec; droppedAt: number; settling: Promise<[number, Record<string, unknown>]> | null }
+interface LateStartCandidate { client: string; spec: WorkerCommandSpec; droppedAt: number; conversationId?: string; settling: Promise<[number, Record<string, unknown>]> | null }
 const lateStarts = new Map<string, LateStartCandidate>();
 const MAX_LATE_STARTS = 32;
 
@@ -13365,6 +13388,12 @@ function lateStartFor(id: string): LateStartCandidate | null {
 
 /** One final answer per late receipt, durable before it is given, shared by a concurrent retry. */
 function settleLateStart(id: string, late: LateStartCandidate, conversation: string): Promise<[number, Record<string, unknown>]> {
+  // Worker adoption happens before the durable write. Pin its destination even
+  // across a failed write: only the exact same receipt can retry or share it.
+  if (late.conversationId !== undefined && late.conversationId !== conversation) {
+    return Promise.resolve<[number, Record<string, unknown>]>([409, { error: 'receipt_conversation_changed' }]);
+  }
+  late.conversationId = conversation;
   late.settling ??= (async (): Promise<[number, Record<string, unknown>]> => {
     const result = adoptLateWorker(late.spec.agent, conversation, late.spec.runId);
     const adopted = result.outcome === 'adopted';

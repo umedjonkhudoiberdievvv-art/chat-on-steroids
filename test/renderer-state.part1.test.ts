@@ -1593,7 +1593,17 @@ it('adds a few matching actions and settings under the chats while typing in ⌘
   const field = doc.getElementById('chatSearch') as HTMLInputElement;
   const results = doc.getElementById('searchResults')!;
   const dialog = doc.getElementById('searchDialog') as HTMLDialogElement;
-  const type = async (text: string) => { field.value = text; field.dispatchEvent(new mounted.window.Event('input', { bubbles: true })); await waitFor(() => expect(searchSessions).toHaveBeenLastCalledWith(text)); await settle(); };
+  const type = async (text: string) => {
+    // A repeated query can already be the last call. Wait for this input's own lookup.
+    const before = searchSessions.mock.calls.length;
+    field.value = text;
+    field.dispatchEvent(new mounted.window.Event('input', { bubbles: true }));
+    await waitFor(() => {
+      expect(searchSessions.mock.calls.length).toBeGreaterThan(before);
+      expect(searchSessions).toHaveBeenLastCalledWith(text);
+    });
+    await settle();
+  };
   (doc.getElementById('searchChatsButton') as HTMLButtonElement).click();
   await settle();
   // Nothing typed: as before, no actions and no settings.
@@ -2598,4 +2608,71 @@ it('rebuilds the turn-changes card when the open chat moves into a project, and 
   doc.querySelector<HTMLButtonElement>('.toast-action')!.click();
   expect(doc.querySelector('.toast')?.textContent).toBe('This checkpoint is no longer available');
   closeRowMenus(doc);
+});
+
+it('rejects a late sidebar page that moves a freshly bound chat back into another project', async () => {
+  const { alpha, beta } = inboxProjects();
+  const now = Date.now();
+  const old = inboxChat('a', { projectId: alpha.id, title: 'Draft A', conversationId: null, chatIds: [], updatedAt: now });
+  const bound = inboxChat('a', { projectId: beta.id, title: 'Bound A', updatedAt: now });
+  const sibling = inboxChat('b', { projectId: beta.id, title: 'Bound B', updatedAt: now - 1 });
+  const keep = inboxChat('older', { projectId: alpha.id, updatedAt: now - 9 });
+  const marker = inboxChat('marker', { projectId: alpha.id, updatedAt: now - 2 });
+  let changed!: () => void, release!: (page: unknown) => void;
+  let fresh = false;
+  const mounted = await mountInbox({
+    listProjects: async () => ({ ok: true, data: [alpha, beta] }),
+    onSessionChanged: (fn: () => void) => { changed = fn; return () => undefined; },
+    listSessions: async (options?: { projectId?: string }) => options?.projectId === alpha.id
+      ? new Promise(resolve => { release = resolve; })
+      : options?.projectId ? listed([]) : listed(fresh ? [bound, sibling, marker] : [old, sibling], {
+        total: 4, nextCursor: { updatedAt: now - 2, id: marker.id }
+      })
+  });
+  const doc = mounted.window.document;
+  const pick = (project: { path: string }) => {
+    doc.querySelector<HTMLButtonElement>('#chatList [data-inbox-control="picker"]')!.click();
+    [...doc.querySelectorAll<HTMLButtonElement>('.inbox-project-picker:not(.is-leaving) [role="option"]')]
+      .find(row => row.title === project.path)!.click();
+  };
+  await waitFor(() => expect(inboxCardIds(doc)).toContain('b'));
+  pick(alpha);
+  await waitFor(() => expect(release).toBeDefined());
+  fresh = true;
+  changed();
+  await waitFor(() => expect(inboxCardIds(doc)).toEqual(['marker']));
+  release(listed([old, keep], { nextCursor: null }));
+  await waitFor(() => expect(inboxCardIds(doc)).toContain('older'));
+  expect(inboxCardIds(doc)).not.toContain('a');
+  pick(beta);
+  await settle();
+  expect(inboxCardIds(doc).sort()).toEqual(['a', 'b']);
+  expect(inboxCardState(doc, 'a').card.textContent).toContain('Bound A');
+  expect(inboxCardState(doc, 'b').card.textContent).toContain('Bound B');
+});
+
+it('rejects a late sidebar page that would resurrect a removed unattributed bucket', async () => {
+  const now = Date.now();
+  const loose = inboxChat('loose', { title: 'Unattributed activity', conversationId: null, chatIds: [], updatedAt: now - 5 });
+  const a = inboxChat('a', { updatedAt: now });
+  const b = inboxChat('b', { updatedAt: now - 1 });
+  let changed!: () => void, release!: (page: unknown) => void;
+  let fresh = false;
+  const mounted = await mountInbox({
+    onSessionChanged: (fn: () => void) => { changed = fn; return () => undefined; },
+    listSessions: async (options?: { cursor?: unknown }) => options?.cursor
+      ? new Promise(resolve => { release = resolve; })
+      : listed(fresh ? [a, b] : [a], { total: 2, nextCursor: fresh ? null : { updatedAt: now, id: 'a' } })
+  });
+  const w = mounted.window, doc = w.document;
+  await waitFor(() => expect(inboxCardIds(doc)).toEqual(['a']));
+  doc.getElementById('sessionList')!.closest('.scroll')!.dispatchEvent(new w.Event('scroll'));
+  await waitFor(() => expect(release).toBeDefined());
+  fresh = true;
+  changed();
+  await waitFor(() => expect(inboxCardIds(doc).sort()).toEqual(['a', 'b']));
+  release(listed([loose], { total: 2, nextCursor: null }));
+  await settle();
+  expect(doc.querySelector('#chatList [data-inbox-control="unattributed"]')).toBeNull();
+  expect(inboxCardIds(doc).sort()).toEqual(['a', 'b']);
 });

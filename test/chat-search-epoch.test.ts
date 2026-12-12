@@ -28,7 +28,8 @@ async function palette() {
   const { initChatSearch } = await import('../src/renderer/chat-search.js');
   let selection = 1;
   const ran = vi.fn();
-  const search = initChatSearch({ select: () => {}, selectedId: () => null, recent: () => [], epoch: () => selection,
+  const openChat = vi.fn();
+  const search = initChatSearch({ select: openChat, selectedId: () => null, recent: () => [], epoch: () => selection,
     actions: () => [{ label: () => 'Terminal', run: ran }] });
   const field = w.document.getElementById('chatSearch') as HTMLInputElement;
   const dialog = w.document.getElementById('searchDialog') as HTMLDialogElement;
@@ -40,7 +41,12 @@ async function palette() {
     (w.document.querySelector('#searchResults .is-action') as HTMLButtonElement).click();
   };
   const faded = () => dialog.dispatchEvent(Object.assign(new w.Event('animationend'), { animationName: 'search-out' }));
-  return { choose, faded, ran, dialog, select: (next: number) => { selection = next; } };
+  const type = (value: string) => {
+    field.value = value;
+    field.dispatchEvent(new w.Event('input', { bubbles: true }));
+  };
+  const enter = (isComposing = false) => field.dispatchEvent(new w.KeyboardEvent('keydown', { key: 'Enter', isComposing, bubbles: true, cancelable: true }));
+  return { choose, faded, ran, dialog, search, type, enter, openChat, select: (next: number) => { selection = next; } };
 }
 
 it('runs a chosen action once the dialog has faded out, for the selection it was chosen for', async () => {
@@ -58,4 +64,52 @@ it('drops a chosen action when another chat or project was selected while the di
   p.faded();
   expect(p.dialog.open).toBe(false);
   expect(p.ran).not.toHaveBeenCalled();
+});
+
+it('does not run an old command when Enter follows a different query before debounce', async () => {
+  const p = await palette();
+  p.search.open();
+  p.type('terminal');
+  await vi.waitFor(() => expect(p.dialog.querySelector('.is-action')).not.toBeNull(), { timeout: 5_000 });
+  p.type('unrelated');
+  p.enter();
+  p.faded();
+  expect(p.ran).not.toHaveBeenCalled();
+  expect(p.dialog.open).toBe(true);
+});
+
+it('discards a previous chat reply during typing and lets Enter open the current result', async () => {
+  const p = await palette();
+  let done!: () => void;
+  const pending = new Promise<void>(resolve => { done = resolve; });
+  const lookup = vi.fn(async (query: string) => {
+    if (query === 'old') await pending;
+    return { ok: true, data: { results: [{ id: query, title: query }], indexed: 1, total: 1 } };
+  });
+  (dom!.window as any).api.searchSessions = lookup;
+  p.search.open();
+  p.type('old');
+  await vi.waitFor(() => expect(lookup).toHaveBeenCalledWith('old'), { timeout: 5_000 });
+  p.type('new');
+  done();
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(p.dialog.querySelector('[data-search-id="old"]')).toBeNull();
+  await vi.waitFor(() => expect(p.dialog.querySelector('[data-search-id="new"]')).not.toBeNull(), { timeout: 5_000 });
+  p.enter();
+  expect(p.openChat).toHaveBeenCalledExactlyOnceWith('new', undefined);
+});
+
+it('honors Enter for a current result during refresh, but not while composing', async () => {
+  const p = await palette();
+  p.search.open();
+  p.type('terminal');
+  await vi.waitFor(() => expect(p.dialog.querySelector('.is-action')).not.toBeNull(), { timeout: 5_000 });
+  p.enter(true);
+  p.faded();
+  expect(p.ran).not.toHaveBeenCalled();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 10_000);
+  try { p.search.refresh(); } finally { clock.mockRestore(); }
+  p.enter();
+  p.faded();
+  expect(p.ran).toHaveBeenCalledOnce();
 });

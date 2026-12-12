@@ -402,7 +402,10 @@ async function loadOnce() {
     'commandAckOutbox',
     'recoveryMonitoring',
     'discardProtectedTabs',
-    'delivery'
+    'delivery',
+    'submittedInputs',
+    'retryRecoveries',
+    'deliveredInputAcks'
   ]);
   settled = Array.isArray(live.settled) ? live.settled : [];
   journal = Array.isArray(live.journal) ? live.journal : [];
@@ -448,6 +451,12 @@ async function loadOnce() {
   if (live.delivery && typeof live.delivery === 'object' && !Array.isArray(live.delivery)) {
     delivery = { ...delivery, ...live.delivery };
   }
+  // Retry custody is session-durable like the journal: Chrome stops this worker after
+  // seconds of idling, which is well inside the 15-75 s Retry window, so an in-memory
+  // latch would be forgotten exactly when a repeated ACK arrives after a restart.
+  submittedInputs = cleanSubmittedInputs(live.submittedInputs);
+  retryRecoveries = cleanRetryRecoveries(live.retryRecoveries);
+  deliveredInputAcks = cleanDeliveredInputAcks(live.deliveredInputAcks);
   loaded = true;
 }
 
@@ -1505,6 +1514,14 @@ async function ackCommand(id, status, error, conversationId, agent, client, sour
     ...(status === 'failed' && !payload.conversationId && ownsDocument(source) ? { source: { tab: source.tab, documentId: source.documentId, navigationEpoch: source.navigationEpoch } } : {}),
     queuedAt: Date.now()
   };
+  // A pending worker Send already owns its exact page result. An id-only replay
+  // must not replace that durable result while the bridge is unavailable.
+  const pending = commandAckOutbox.find(entry => entry && entry.kind !== 'input' && entry.id === id);
+  if (pending?.status === 'sent' && pending.agent && pending.client && pending.conversationId &&
+      (pending.client !== payload.client || pending.conversationId !== payload.conversationId ||
+       pending.agent !== payload.agent || pending.status !== payload.status)) {
+    return { ok: false, status: 409, error: 'conflicting_command_receipt' };
+  }
   // One command has one terminal page result. Replace an earlier replay copy rather than
   // allowing duplicate storage entries to race each other after a worker restart.
   const retained = commandAckOutbox.filter((entry) => entry && (entry.kind === 'input' || entry.id !== id));
@@ -1547,6 +1564,14 @@ async function ackDesktopInput(id, owner, conversationId, messageId) {
   if (!conversationId || typeof messageId !== 'string' || !messageId || messageId.length > 256) return { ok: false, error: 'missing_send_receipt' };
   const previous = commandAckOutbox.find(entry => entry.kind === 'input' && entry.id === id);
   if (previous && (previous.owner !== owner || previous.conversationId !== conversationId || previous.messageId !== messageId)) return { ok: false, error: 'conflicting_send_receipt' };
+  // This exact receipt was already confirmed by the app and the page is repeating it
+  // because the reply was lost. Asking again can only earn a 409 that the page would
+  // read as a failed send, so answer from the durable record instead.
+  const delivered = deliveredInputAcks[id];
+  if (!previous && delivered && delivered.owner === owner &&
+      delivered.conversationId === conversationId && delivered.messageId === messageId) {
+    return { ok: true, data: { ok: true }, queued: false, delivered: true };
+  }
   if (!previous) {
     if (commandAckOutbox.length >= 200) return { ok: false, error: 'receipt_journal_full' };
     commandAckOutbox.push({ kind: 'input', id, owner, conversationId, messageId, queuedAt: Date.now() });
@@ -1555,9 +1580,17 @@ async function ackDesktopInput(id, owner, conversationId, messageId) {
   scheduleRetry();
   const result = await drainCommandAcks(id);
   if (result.ok && result.data?.ok === false) return result;
-  if (!result.ok && !commandAckOutbox.some(entry => entry.kind === 'input' && entry.id === id)) return result;
+  const stillQueued = commandAckOutbox.some(entry => entry.kind === 'input' && entry.id === id);
+  if (!result.ok && !stillQueued) return result;
+  // Only the app's own confirmation is recorded. A transport failure, a rejection or a
+  // conflicting answer leaves the receipt askable again.
+  if (!stillQueued && result.ok && result.data?.ok === true) {
+    deliveredInputAcks[id] = { owner, conversationId, messageId, at: Date.now() };
+    trimRetryRecoveryState();
+    await persistRetryRecovery();
+  }
   // Custody, not a network response, is the page's completion boundary.
-  return { ok: true, data: { ok: true }, queued: commandAckOutbox.some(entry => entry.kind === 'input' && entry.id === id) };
+  return { ok: true, data: { ok: true }, queued: stillQueued };
 }
 
 /**
@@ -2360,6 +2393,326 @@ function offerDesktopInput(tabId, message) {
       scheduleDesktopInputRetry(message.id, tabId, 'unreachable');
     }
   );
+}
+
+// ------------------------------------------------- ChatGPT's own Retry, once (D9)
+
+/**
+ * ChatGPT can answer a submitted turn with its own notice ("the account changed, send the
+ * message again") and a Retry control that re-sends that same question. Nothing then streams,
+ * so a worker's first turn never reports and the app gives up after 120 s. The control is
+ * ChatGPT's own, so pressing it once repeats the identical user message instead of adding a
+ * second one.
+ *
+ * Only an input the app says it is sending right now, with a Send receipt from the page, is
+ * eligible. One click per input id, never retried after it, and nothing after the deadline
+ * below (before the app's own 120 s). A page without the control is left to the app's repair
+ * path, and a page that never answers costs one probe per maintenance pass at most.
+ */
+const RETRY_RECOVERY_AFTER_MS = 15_000;
+const RETRY_RECOVERY_DEADLINE_MS = 75_000;
+const RETRY_RECOVERY_MAX = 50;
+/** Send receipts not yet retired, by input id: the exact page question id, tab and document. */
+let submittedInputs = {};
+/** The single bounded Retry attempt per submitted input, by id. */
+let retryRecoveries = {};
+/**
+ * Send receipts the app has already confirmed, by input id.
+ *
+ * The page repeats its ACK when a reply is lost. Without this record the repeat is
+ * posted again, and after the first one landed the app answers 409 `input_not_pending`
+ * - which the page reads as "the send was not accepted" even though it was. Bounded and
+ * session-durable like the Retry latches: the repeat arrives seconds later, possibly
+ * after this worker was stopped.
+ */
+let deliveredInputAcks = {};
+let retryRecoveryBusy = false;
+
+/** Only well-formed persisted receipts survive a load; anything else proves nothing. */
+function cleanSubmittedInputs(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const entries = Object.entries(value).filter(([id, row]) =>
+    typeof id === 'string' && id.length > 0 && id.length <= 128 && row && typeof row === 'object' &&
+    Number.isInteger(row.tab) && row.tab >= 0 && typeof row.documentId === 'string' &&
+    row.documentId.length > 0 && row.documentId.length <= 256 &&
+    typeof row.messageId === 'string' && row.messageId.length > 0 && row.messageId.length <= 256 &&
+    Number.isFinite(row.at) && row.at > 0);
+  return Object.fromEntries(entries.slice(-RETRY_RECOVERY_MAX).map(([id, row]) => [id, {
+    tab: row.tab,
+    documentId: row.documentId,
+    navigationEpoch: Number.isSafeInteger(row.navigationEpoch) && row.navigationEpoch >= 0 ? row.navigationEpoch : null,
+    conversationId: cleanConversationId(row.conversationId),
+    messageId: row.messageId,
+    at: row.at
+  }]));
+}
+
+function cleanRetryRecoveries(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const spent = new Set([true, 'expired', 'settled', 'unknown']);
+  const entries = Object.entries(value).filter(([id, row]) =>
+    typeof id === 'string' && id.length > 0 && id.length <= 128 && row && typeof row === 'object' &&
+    Number.isFinite(row.at));
+  return Object.fromEntries(entries.slice(-RETRY_RECOVERY_MAX).map(([id, row]) => [id, {
+    at: row.at,
+    clicked: spent.has(row.clicked) ? row.clicked : false,
+    ...(row.probing === true ? { probing: true } : {})
+  }]));
+}
+
+/** Only a well-formed confirmed receipt may short-circuit a repeat: anything else is asked again. */
+function cleanDeliveredInputAcks(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const entries = Object.entries(value).filter(([id, row]) =>
+    /^[a-f0-9-]{36}$/i.test(id) && row && typeof row === 'object' &&
+    typeof row.owner === 'string' && row.owner.length > 0 && row.owner.length <= 160 &&
+    typeof row.conversationId === 'string' && row.conversationId.length > 0 && row.conversationId.length <= 64 &&
+    typeof row.messageId === 'string' && row.messageId.length > 0 && row.messageId.length <= 256 &&
+    Number.isFinite(row.at) && row.at > 0);
+  return Object.fromEntries(entries.slice(-RETRY_RECOVERY_MAX).map(([id, row]) => [id, {
+    owner: row.owner, conversationId: row.conversationId, messageId: row.messageId, at: row.at
+  }]));
+}
+
+function trimRetryRecoveryState() {
+  submittedInputs = Object.fromEntries(Object.entries(submittedInputs).slice(-RETRY_RECOVERY_MAX));
+  retryRecoveries = Object.fromEntries(Object.entries(retryRecoveries).slice(-RETRY_RECOVERY_MAX));
+  deliveredInputAcks = Object.fromEntries(Object.entries(deliveredInputAcks).slice(-RETRY_RECOVERY_MAX));
+}
+
+/**
+ * Persists Retry custody (receipts, spent/settled latches, in-flight claims) to
+ * storage.session, which survives this worker being stopped but not the browser
+ * closing — the right lifetime, since a closed browser takes the page document too.
+ * Serialised like the journal writes: whole-snapshot writes landing out of order
+ * could otherwise resurrect an older latch over a newer claim.
+ */
+let retryPersistQueue = Promise.resolve();
+function persistRetryRecovery() {
+  const write = retryPersistQueue.then(async () => {
+    await chrome.storage.session.set({ submittedInputs, retryRecoveries, deliveredInputAcks });
+    return true;
+  });
+  retryPersistQueue = write.then(() => undefined, () => undefined);
+  return write.catch(() => false);
+}
+
+async function noteSubmittedInput(id, source, conversationId, messageId) {
+  if (typeof id !== 'string' || !id || id.length > 128 || !source || !Number.isInteger(source.tab) ||
+      typeof source.documentId !== 'string' || !source.documentId ||
+      typeof messageId !== 'string' || !messageId || messageId.length > 256) return false;
+  const state = retryRecoveries[id];
+  // A settled, expired or unknown-outcome input is finished: a repeated ACK (the page
+  // retries it when a reply is lost) must never re-arm a Retry for it.
+  if (state && (state.clicked === 'settled' || state.clicked === 'expired' || state.clicked === 'unknown')) return false;
+  const previous = submittedInputs[id];
+  // One input id names one submitted question. A receipt naming a different message
+  // proves a conflict, not a new attempt; the first proven receipt keeps custody.
+  if (previous && previous.messageId !== messageId) return false;
+  const epoch = Number.isSafeInteger(source.navigationEpoch) && source.navigationEpoch >= 0
+    ? source.navigationEpoch
+    : (Number.isSafeInteger(tabEpochs[String(source.tab)]) ? tabEpochs[String(source.tab)] : null);
+  // Same message in a new document (reload, SPA navigation): refresh the locator but
+  // keep the original clock and the Retry state untouched, so a click already spent
+  // in the old document can never be spent again in the new one.
+  if (previous) delete submittedInputs[id];
+  submittedInputs[id] = { tab: source.tab, documentId: source.documentId, navigationEpoch: epoch,
+    conversationId: cleanConversationId(conversationId) || previous?.conversationId || null,
+    messageId, at: previous ? previous.at : Date.now() };
+  if (!state) retryRecoveries[id] = { at: submittedInputs[id].at, clicked: false };
+  trimRetryRecoveryState();
+  return persistRetryRecovery();
+}
+
+/**
+ * Retires an input with a tombstone rather than deleting every trace. The latch
+ * survives in `retryRecoveries` (bounded, session-durable) so a late repeated ACK
+ * or a stale sending snapshot cannot resurrect a Retry for a request that has
+ * already been answered, failed or cancelled — that click would resend it.
+ */
+function forgetSubmittedInput(id) {
+  if (typeof id !== 'string' || !id) return;
+  const receiptAt = submittedInputs[id]?.at;
+  const stateAt = retryRecoveries[id]?.at;
+  delete submittedInputs[id];
+  delete retryRecoveries[id];
+  retryRecoveries[id] = { at: stateAt || receiptAt || Date.now(), clicked: 'settled' };
+  trimRetryRecoveryState();
+}
+
+/**
+ * Page half of the Retry recovery, run inside the ChatGPT tab.
+ *
+ * Self-contained on purpose: `chrome.scripting.executeScript` sends only this function's own
+ * source, so it may not close over anything in this file. It re-reads every condition
+ * immediately before the one click, and it is the only place that decides.
+ */
+function clickOwnRetryOnce(receiptMessageId) {
+  const visible = (element) => {
+    if (!element || !element.getClientRects().length) return false;
+    const style = getComputedStyle(element);
+    return style.visibility !== 'hidden' && style.display !== 'none';
+  };
+  const label = (button) => {
+    // One source only. Concatenating innerText, textContent and aria-label repeats the
+    // same word ("Retry Retry Retry") and breaks the exact-match checks below, in both
+    // directions: a real Retry missed, and a real Stop not recognised as streaming.
+    const raw = [button.getAttribute('aria-label'), button.innerText, button.textContent]
+      .find((value) => typeof value === 'string' && value.trim());
+    return (raw || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  };
+  const own = '.clf-stream, .clf-stage, .clf-composer, .clf-boot, [data-clf-user-text]';
+  const questions = [...document.querySelectorAll('[data-message-author-role="user"]')].filter(visible);
+  if (!questions.length) return { reason: 'no-submitted-question' };
+  const question = questions[questions.length - 1];
+  // The newest question on the page must be the one the Send receipt named: an older turn's
+  // error card above a still-typing draft must never be retried. Absence of proof forbids
+  // the click exactly as a mismatch does — a question with no data-message-id, or a receipt
+  // naming none, cannot be shown to be the submitted message this recovery owns.
+  const expected = typeof receiptMessageId === 'string' && receiptMessageId ? receiptMessageId : null;
+  const shown = question.getAttribute('data-message-id') ||
+    question.closest('[data-message-id]')?.getAttribute('data-message-id');
+  if (!expected || !shown) return { reason: 'question-unproven' };
+  if (shown !== expected) return { reason: 'question-mismatch' };
+  const controls = [...document.querySelectorAll('button')].filter(visible);
+  if (controls.some(button => /^(stop|остановить)(?: generating| responding| streaming| generation)?$/.test(label(button))))
+    return { reason: 'streaming' };
+  // ChatGPT's "account changed / send again" notice, in the wordings measured so far.
+  const notice = /учётная запись сменилась|учетная запись сменилась|account (?:has )?changed|send (?:the|your) message again|отправьте сообщение (?:еще|ещё) раз/i;
+  const retry = /^(retry|try again|повторить|отправить (?:еще|ещё) раз|reintentar|erneut versuchen)$/i;
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (!notice.test(node.nodeValue || '')) continue;
+    let container = node.parentElement;
+    for (let up = 0; container && up < 6 && container !== document.body; up += 1, container = container.parentElement) {
+      if (!visible(container) || container.closest(own) || (container.textContent || '').length > 1200) break;
+      const buttons = [...container.querySelectorAll('button')].filter(button =>
+        visible(button) && !button.disabled && button.getAttribute('aria-disabled') !== 'true' && retry.test(label(button)) &&
+        (question.compareDocumentPosition(button) & Node.DOCUMENT_POSITION_FOLLOWING) &&
+        !button.closest(`${own}, nav, aside, header, form, [role="navigation"], [role="menu"], [hidden], [inert], [aria-hidden="true"]`));
+      if (buttons.length > 1) return { reason: 'ambiguous-retry' };
+      if (buttons.length === 1) {
+        if (buttons[0].dataset.cosRetryClicked === '1') return { reason: 'already-clicked' };
+        buttons[0].dataset.cosRetryClicked = '1';
+        buttons[0].click();
+        return { clicked: true };
+      }
+    }
+  }
+  return { reason: 'no-retry' };
+}
+
+async function recoverUnansweredInputs(sendingIds) {
+  if (retryRecoveryBusy) return;
+  const sending = new Set(Array.isArray(sendingIds) ? sendingIds.filter(id => typeof id === 'string' && id) : []);
+  retryRecoveryBusy = true;
+  try {
+    // The app's current sending set is the whole lifetime of an attempt: once it stops sending
+    // an input, that input is settled (answered, failed or cancelled) and stays settled even
+    // if a later snapshot or a repeated ACK names it again. Tombstone first, persist, then probe.
+    let changed = false;
+    for (const id of Object.keys(submittedInputs)) {
+      if (sending.has(id)) continue;
+      forgetSubmittedInput(id);
+      changed = true;
+    }
+    for (const id of Object.keys(retryRecoveries)) {
+      const state = retryRecoveries[id];
+      if (state && !state.clicked && !sending.has(id)) {
+        retryRecoveries[id] = { at: Number.isFinite(state.at) ? state.at : Date.now(), clicked: 'settled' };
+        changed = true;
+      }
+    }
+    if (changed) await persistRetryRecovery();
+    const now = Date.now();
+    for (const [id, receipt] of Object.entries(submittedInputs)) {
+      if (submittedInputs[id] !== receipt || !sending.has(id)) continue;
+      let state = retryRecoveries[id];
+      if (!state || typeof state !== 'object') {
+        state = { at: receipt.at, clicked: false };
+        retryRecoveries[id] = state;
+      }
+      if (state.clicked) continue;
+      if (state.probing) {
+        // A claim with no recorded outcome belongs to a dead worker lifetime (or a crashed
+        // dispatch): whether the page was clicked is unknowable, so fail closed — spent.
+        state.clicked = 'unknown';
+        delete state.probing;
+        await persistRetryRecovery();
+        continue;
+      }
+      if (!Number.isFinite(state.at)) state.at = receipt.at;
+      if (now - state.at < RETRY_RECOVERY_AFTER_MS) continue;
+      if (now - state.at > RETRY_RECOVERY_DEADLINE_MS) {
+        state.clicked = 'expired';
+        await persistRetryRecovery();
+        continue;
+      }
+      // The receipt's own tab, document and navigation epoch must still be the live ones,
+      // pinned to the epoch captured at receipt time — not today's epoch, which would
+      // ratify any navigation that happened since.
+      const receiptEpoch = (row) => Number.isSafeInteger(row.navigationEpoch)
+        ? row.navigationEpoch : tabEpochs[String(row.tab)];
+      if (tabDocuments[String(receipt.tab)] !== receipt.documentId ||
+          !ownsDocument({ tab: receipt.tab, documentId: receipt.documentId, navigationEpoch: receiptEpoch(receipt) })) continue;
+      if (receipt.conversationId) {
+        let currentConversation = cleanConversationId(tabConversations[String(receipt.tab)]);
+        if (!currentConversation) {
+          let tab = null;
+          try { tab = await chrome.tabs.get(receipt.tab); } catch { continue; }
+          if (submittedInputs[id] !== receipt || retryRecoveries[id] !== state || state.clicked) continue;
+          currentConversation = conversationForTab(tab);
+        }
+        if (currentConversation !== receipt.conversationId) continue;
+      }
+      // Claim durably *before* dispatch. If this worker dies while the probe is in flight,
+      // the persisted claim is what stops the next lifetime spending a second click: the
+      // page-side marker only covers the same button element in the same document.
+      state.probing = true;
+      if (!(await persistRetryRecovery())) { delete state.probing; continue; }
+      const clearClaim = async () => { delete state.probing; await persistRetryRecovery(); };
+      // Re-validate after every await, synchronously before dispatch: a result delivery,
+      // a fail, a cancel or a navigation during the awaits above must win over this probe.
+      if (submittedInputs[id] !== receipt || retryRecoveries[id] !== state || state.clicked || state.probing !== true) continue;
+      if (Date.now() - state.at > RETRY_RECOVERY_DEADLINE_MS) {
+        state.clicked = 'expired';
+        await clearClaim();
+        continue;
+      }
+      if (tabDocuments[String(receipt.tab)] !== receipt.documentId ||
+          !ownsDocument({ tab: receipt.tab, documentId: receipt.documentId, navigationEpoch: receiptEpoch(receipt) })) {
+        await clearClaim();
+        continue;
+      }
+      const knownConversation = cleanConversationId(tabConversations[String(receipt.tab)]);
+      if (receipt.conversationId && knownConversation && knownConversation !== receipt.conversationId) {
+        await clearClaim();
+        continue;
+      }
+      let outcome = null;
+      let dispatchFailed = false;
+      try {
+        const results = await chrome.scripting.executeScript({
+          target: { tabId: receipt.tab, documentIds: [receipt.documentId] },
+          func: clickOwnRetryOnce,
+          args: [receipt.messageId]
+        });
+        outcome = Array.isArray(results) ? results[0]?.result : null;
+      } catch { dispatchFailed = true; }
+      // A terminal delivery during dispatch replaced this state with a tombstone; never
+      // mutate the replacement, and never resurrect the receipt it retired.
+      if (retryRecoveries[id] !== state) continue;
+      if (dispatchFailed) state.clicked = 'unknown';
+      else if (outcome?.clicked === true || outcome?.reason === 'already-clicked') state.clicked = true;
+      delete state.probing;
+      await persistRetryRecovery();
+      if (outcome?.clicked === true) {
+        console.info(`desktop input ${id}: no answer was streaming and ChatGPT offered its own Retry; clicked it once (tab ${receipt.tab})`);
+      }
+    }
+  } finally {
+    retryRecoveryBusy = false;
+  }
 }
 
 // Missing-tab reports only expose a pre-claim failure in main; they never
@@ -3928,6 +4281,9 @@ async function maintainOnce() {
   // Fulfilling a due repair must not wait behind window layout, input preparation
   // or serial idle-tab probes. Keep the same single maintenance owner and receipt.
   await performBrowserRepairs(repairs, reply.data);
+  // A submitted question whose answer never streams: one bounded attempt on ChatGPT's own
+  // Retry. It never waits behind or delays the rest of this pass.
+  void recoverUnansweredInputs(reply.data.inputSendingIds).catch(() => undefined);
   // Reuse this maintenance scan/cadence; recorder repair must never delay owed actions.
   void restoreSilentRecorders(observedTabs, intent).catch(() => undefined);
   await applyRequestedBrowserPreferences(reply.data.browserPreferenceRequest);
@@ -4565,9 +4921,11 @@ function serializeTab(tab, operation) {
 
 /** Best-effort telemetry: one HTTP flight and one coalesced successor per tab, never tab-queue I/O. */
 const modelDiagnosticFlights = new Map();
-function queueModelDiagnostic(body, source) {
+const receiptDiagnosticFlights = new Map();
+function queueCommandDiagnostic(body, source) {
+  const flights = body.step === 'model-diagnostic' ? modelDiagnosticFlights : receiptDiagnosticFlights;
   if (!ownsDocument(source)) return false;
-  const report = { body, source, intent: connectionEpoch }, active = modelDiagnosticFlights.get(source.tab);
+  const report = { body, source, intent: connectionEpoch }, active = flights.get(source.tab);
   if (active) {
     const prior = active.next || active.current, before = prior.body.modelSelection, after = body.modelSelection;
     if (prior.intent === report.intent && prior.source.documentId === source.documentId &&
@@ -4578,7 +4936,7 @@ function queueModelDiagnostic(body, source) {
     return true;
   }
   const flight = { current: null, next: report };
-  modelDiagnosticFlights.set(source.tab, flight);
+  flights.set(source.tab, flight);
   void (async () => {
     try {
       while (flight.next) {
@@ -4588,7 +4946,7 @@ function queueModelDiagnostic(body, source) {
         if (!isCurrent()) continue;
         await call('/commands/step', { method: 'POST', body: JSON.stringify(next.body), isCurrent });
       }
-    } finally { modelDiagnosticFlights.delete(source.tab); }
+    } finally { flights.delete(source.tab); }
   })().catch(() => undefined);
   return true;
 }
@@ -4788,7 +5146,10 @@ const HANDLERS = {
     }
     if (message.ack === true && message.lifetime !== 'temporary-planner') {
       if (message.conversationId !== conversationId || !ownsDocument(source)) return { ok: false, error: 'stale_send_receipt' };
-      return ackDesktopInput(id, owner, conversationId, message.messageId);
+      const receipt = await ackDesktopInput(id, owner, conversationId, message.messageId);
+      // Only a page-confirmed Send receipt arms the one Retry recovery for this input.
+      if (receipt?.ok === true) await noteSubmittedInput(id, source, conversationId, message.messageId);
+      return receipt;
     }
     if (typeof message.attachmentId === 'string') {
       if (message.owner !== owner || !ownsDocument(source)) return { ok: false };
@@ -4804,6 +5165,12 @@ const HANDLERS = {
     const result = await call(typeof message.partial === 'string' ? '/input/progress' : typeof message.response === 'string' ? '/input/answer' : message.fail === true ? '/input/fail' : message.ack === true ? '/input/ack' : '/input/claim', {
       method: 'POST', body: JSON.stringify({ id, owner, conversationId, selectionCatalog, selectionCatalogStatus, recoveryAction: ['stop', 'stopped'].includes(message.recoveryAction) ? message.recoveryAction : undefined, silenceBusyTurnId: typeof message.silenceBusyTurnId === 'string' ? message.silenceBusyTurnId : undefined, recoveryVeto: message.recoveryVeto === 'page-final' ? 'page-final' : undefined, requiresAuthorization: message.requiresAuthorization === true, authorize: message.authorize === true, partial: typeof message.partial === 'string' ? message.partial.slice(-8000) : undefined, messageId: typeof message.messageId === 'string' ? message.messageId : undefined, error: message.error, detail: typeof message.detail === 'string' && RELEASE_DETAIL.test(message.detail) ? message.detail : undefined, response: typeof message.response === 'string' ? message.response.slice(0, 16001) : undefined, project: typeof message.project === 'string' && /^g-p-[0-9a-f]{32}$/.test(message.project) ? message.project : undefined })
     });
+    // A final answer or a failure ends the wait: the Retry watchdog is retired with it,
+    // as a durable tombstone, before this handler's later steps run.
+    if (typeof message.response === 'string' || message.fail === true) {
+      forgetSubmittedInput(id);
+      await persistRetryRecovery();
+    }
     if (typeof message.response === 'string' && message.lifetime === 'temporary-planner' && result.ok && result.data?.ok === true && ownsDocument(source)) {
       // Acceptance retires this exact helper immediately. Fresh page proof still
       // protects generation, a user draft, pinning and document/navigation changes.
@@ -5522,7 +5889,11 @@ const HANDLERS = {
       // The app validates the fixed diagnostic shape; old apps ignore this optional field.
       ...(message.modelSelection && typeof message.modelSelection === 'object' && JSON.stringify(message.modelSelection).length <= 8192
         ? { modelSelection: message.modelSelection } : {}) };
-    if (step === 'model-diagnostic') return { ok: queueModelDiagnostic(body, source) };
+    if (step === 'model-diagnostic') return { ok: queueCommandDiagnostic(body, source) };
+    // Receipt telemetry must not hold this tab's ACK or coalesce with model evidence.
+    if (['worker-no-route', 'worker-route-conflict', 'worker-no-row'].includes(step)) {
+      return { ok: queueCommandDiagnostic({ id, client: body.client, step }, source) };
+    }
     const result = await call('/commands/step', { method: 'POST', body: JSON.stringify(body) });
     // A worker's later stage can move its deadline; the page needs the new one (older apps send none).
     const expiresAt = result.data?.expiresAt;

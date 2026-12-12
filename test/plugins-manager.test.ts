@@ -38,6 +38,7 @@ function remoteFixture() {
   let initializations = 0;
   let toolCalls = 0;
   let onList: (() => Promise<void>) | undefined;
+  let onCall: (() => void) | undefined;
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
     if (init?.method !== 'POST') return new Response(null, { status: 405 });
     const message = JSON.parse(String(init.body));
@@ -60,6 +61,7 @@ function remoteFixture() {
     }
     else if (message.method === 'tools/call') {
       toolCalls++;
+      onCall?.();
       result = { content: [{ type: 'text', text: 'ok' }] };
     } else result = {};
     return new Response(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }), {
@@ -71,6 +73,7 @@ function remoteFixture() {
     networkCode: (value: string) => { networkCode = value; },
     httpStatus: (value: number) => { httpStatus = value; },
     onList: (handler: (() => Promise<void>) | undefined) => { onList = handler; },
+    onCall: (handler: (() => void) | undefined) => { onCall = handler; },
     get initializations() { return initializations; },
     get toolCalls() { return toolCalls; },
   };
@@ -893,6 +896,42 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
     stop();
   });
 
+  it('continues exactly one reconnect when the replacement closes during catalog save', async () => {
+    const remote = remoteFixture();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const row = (await manager.install({ source: { kind: 'remote', url: 'https://remote.example/mcp' } })).plugins[0]!;
+    expect(row.status).toBe('error');
+    const connections = vi.spyOn(Client.prototype, 'connect');
+    let markSaving!: () => void, releaseSave!: () => void;
+    const saving = new Promise<void>(resolve => { markSaving = resolve; });
+    const released = new Promise<void>(resolve => { releaseSave = resolve; });
+    const write = durableModule.writeDurableNow;
+    vi.spyOn(durableModule, 'writeDurableNow').mockImplementationOnce(async (name, value) => {
+      markSaving();
+      await released;
+      await write(name, value);
+    });
+    remote.online(true);
+    try {
+      await vi.advanceTimersByTimeAsync(10_000);
+      await saving;
+      expect(manager.tools().map(tool => tool.name)).toEqual(['remote_action']);
+      await (connections.mock.contexts[0] as Client).close();
+      expect(manager.snapshot().plugins[0]?.status).toBe('error');
+      expect(manager.tools()).toEqual([]);
+    } finally {
+      releaseSave();
+    }
+    const retries = () => getLog().filter(entry => entry.message.includes(`Remote MCP plugin ${row.id}: connection failed`));
+    await vi.waitFor(() => expect(retries()).toHaveLength(2));
+    expect(retries()[1]?.message).toContain('retry in 20s');
+    await vi.advanceTimersByTimeAsync(20_000);
+    await vi.waitFor(() => expect(manager.snapshot().plugins[0]?.status).toBe('ready'));
+    expect(manager.tools().map(tool => tool.name)).toEqual(['remote_action']);
+    expect(remote.initializations).toBe(3);
+    expect(remote.toolCalls).toBe(0);
+  });
+
   it('recovers an actual loopback Streamable HTTP server that starts after the plugin', async () => {
     let initialized = 0;
     const server = createServer(async (request, response) => {
@@ -937,7 +976,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
     }
   });
 
-  it('backs off a permanently unavailable remote MCP with a ceiling and no busy loop', async () => {
+  it('bounds recovery of a permanently unavailable remote MCP and permits an explicit restart', async () => {
     const remote = remoteFixture();
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const row = (await manager.install({ source: { kind: 'remote', url: 'https://remote.example/mcp' } })).plugins[0]!;
@@ -948,7 +987,24 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
     expect(remote.initializations).toBe(7);
     await vi.advanceTimersByTimeAsync(1_000);
     expect(remote.initializations).toBe(8);
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(remote.initializations).toBe(9); // Initial connection plus eight automatic attempts.
+    await vi.advanceTimersByTimeAsync(900_000);
+    expect(remote.initializations).toBe(9);
     expect(manager.snapshot().plugins[0]?.status).toBe('error');
+    expect(manager.snapshot().plugins[0]?.error).toContain('Automatic reconnection stopped after 8 attempts');
+    expect(manager.tools()).toEqual([]);
+    remote.online(true);
+    await manager.restart(row.id);
+    expect(remote.initializations).toBe(10);
+    expect(manager.snapshot().plugins[0]?.status).toBe('ready');
+    // A later, independent outage gets a fresh recovery budget.
+    remote.online(false);
+    expect((await manager.call('remote_action', {})).isError).toBe(true);
+    remote.online(true);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.waitFor(() => expect(manager.snapshot().plugins[0]?.status).toBe('ready'));
+    expect(remote.initializations).toBe(11);
   });
 
   it('stops pending remote retries after disable, uninstall, manual restart or shutdown', async () => {
@@ -992,6 +1048,29 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
     expect(remote.toolCalls).toBe(0);
     expect((await manager.call('remote_action', {})).isError).not.toBe(true);
     expect(remote.toolCalls).toBe(1);
+  });
+
+  it('restores remote discovery after a lost tool response without replaying the applied call', async () => {
+    const remote = remoteFixture();
+    remote.online(true);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    await manager.install({ source: { kind: 'remote', url: 'https://remote.example/mcp' } });
+    remote.onCall(() => { throw Object.assign(new TypeError('fetch failed'), {
+      cause: Object.assign(new Error('socket closed'), { code: 'UND_ERR_SOCKET' }),
+    }); });
+    const outcome = vi.fn();
+    const result = await manager.call('remote_action', {}, outcome);
+    expect(JSON.stringify(result)).toContain('CoS did not retry');
+    expect(outcome).toHaveBeenCalledExactlyOnceWith('tool_execution_error');
+    expect(remote.toolCalls).toBe(1);
+    expect(manager.tools()).toEqual([]);
+    remote.onCall(undefined);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.waitFor(() => expect(manager.snapshot().plugins[0]?.status).toBe('ready'));
+    expect(remote.initializations).toBe(2);
+    expect(remote.toolCalls).toBe(1);
+    expect((await manager.call('remote_action', {})).isError).not.toBe(true);
+    expect(remote.toolCalls).toBe(2);
   });
 
   it('reconnects after UND_ERR_SOCKET while initializing MCP', async () => {
@@ -1236,6 +1315,77 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
     expect((await slow).isError).toBe(true);
     await vi.advanceTimersByTimeAsync(10_000);
     expect(remote.initializations).toBe(1);
+  });
+
+  it('does not restart a forbidden reconnect when an old call later loses its transport', async () => {
+    const remote = remoteFixture();
+    remote.online(true);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const row = (await manager.install({ source: { kind: 'remote', url: 'https://remote.example/mcp' } })).plugins[0]!;
+    expect(row.status).toBe('ready');
+    const pending = new Map<string, (reason: Error) => void>();
+    const calls = vi.spyOn(Client.prototype, 'callTool').mockImplementation(request => new Promise((_resolve, reject) => {
+      pending.set(String(request.arguments?.kind), reject);
+    }));
+    const networkFailure = () => Object.assign(new TypeError('fetch failed'), {
+      cause: Object.assign(new Error('socket closed'), { code: 'UND_ERR_SOCKET' }),
+    });
+    const first = manager.call('remote_action', { kind: 'first' });
+    const late = manager.call('remote_action', { kind: 'late' });
+    await vi.waitFor(() => expect(pending.size).toBe(2));
+    pending.get('first')!(networkFailure());
+    expect((await first).isError).toBe(true);
+    remote.httpStatus(403);
+    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.waitFor(() => expect(getLog().some(entry => entry.message.includes(
+      `Remote MCP plugin ${row.id}: not retrying (HTTP 403)`))).toBe(true));
+    expect(remote.initializations).toBe(2);
+    remote.httpStatus(0);
+    pending.get('late')!(networkFailure());
+    expect((await late).isError).toBe(true);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(remote.initializations).toBe(2);
+    expect(manager.tools()).toEqual([]);
+    expect(calls).toHaveBeenCalledTimes(2);
+    await manager.restart(row.id);
+    expect(remote.initializations).toBe(3);
+    expect(manager.snapshot().plugins[0]?.status).toBe('ready');
+  });
+
+  it('does not spend an extra reconnect attempt when an old call fails during recovery', async () => {
+    const remote = remoteFixture();
+    remote.online(true);
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const row = (await manager.install({ source: { kind: 'remote', url: 'https://remote.example/mcp' } })).plugins[0]!;
+    const rejected = new Map<string, (error: Error) => void>();
+    vi.spyOn(Client.prototype, 'callTool').mockImplementation(request => new Promise((_resolve, reject) => {
+      rejected.set(String(request.arguments?.kind), reject);
+    }));
+    const networkFailure = () => Object.assign(new TypeError('fetch failed'), {
+      cause: Object.assign(new Error('socket closed'), { code: 'UND_ERR_SOCKET' }),
+    });
+    const first = manager.call('remote_action', { kind: 'first' });
+    const late = manager.call('remote_action', { kind: 'late' });
+    await vi.waitFor(() => expect(rejected.size).toBe(2));
+    rejected.get('first')!(networkFailure());
+    expect((await first).isError).toBe(true);
+    let listingStarted!: () => void, rejectListing!: (error: Error) => void;
+    const started = new Promise<void>(resolve => { listingStarted = resolve; });
+    const held = new Promise<void>((_resolve, reject) => { rejectListing = reject; });
+    remote.onList(async () => { listingStarted(); await held; });
+    await vi.advanceTimersByTimeAsync(10_000);
+    await started;
+    rejected.get('late')!(networkFailure());
+    expect((await late).isError).toBe(true);
+    const recoveryLogs = () => getLog().filter(entry => entry.message.includes(`Remote MCP plugin ${row.id}: connection failed`));
+    expect(recoveryLogs()).toHaveLength(1);
+    rejectListing(networkFailure());
+    await vi.waitFor(() => expect(recoveryLogs()).toHaveLength(2));
+    expect(recoveryLogs()[1]?.message).toContain('retry in 20s');
+    remote.onList(undefined);
+    await vi.advanceTimersByTimeAsync(20_000);
+    await vi.waitFor(() => expect(manager.snapshot().plugins[0]?.status).toBe('ready'));
+    expect(remote.initializations).toBe(3);
   });
 
   it.each(['successful', 'failed'] as const)(

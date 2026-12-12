@@ -1,5 +1,6 @@
 import { appBrand } from './app-brand.js';
 import { registerAgentOutputIpc } from './agent-output-ipc.js';
+import { rememberProjectMemory, forgetProjectMemory, recallProjectMemory, changeProjectMemory } from './memory.js';
 import { onChatsAtOnceChange, resumeAutomaticSends } from './chats-at-once.js';
 import { MAX_CHAT_STYLE_CHARS } from '../shared/chat-style.js';
 import { registerWorkspaceTerminalIpc } from './workspace-terminal-ipc.js';
@@ -1654,6 +1655,33 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
     const project = await setRelatedFolders(id, folders);
     push('session:changed');
     return relatedFolderViews(project);
+  });
+  // The project's local menu is the only admission path for these facts.
+  // No connector tool accepts a project id or receives this ledger. Sharing is per fact, opt-in.
+  handle('projects:memory', async (payload, event) => {
+    // The general IPC wrapper tolerates a missing window for existing
+    // lifecycle callers. Memory disclosure/mutation must instead fail closed.
+    const owner = getWindow();
+    if (!owner || owner.isDestroyed() || event?.sender !== owner.webContents ||
+        !event.senderFrame || event.senderFrame !== owner.webContents.mainFrame)
+      throw new Error('Refused: this request did not come from the app window.');
+    const request = z.discriminatedUnion('action', [
+      z.object({ action: z.literal('recall'), projectId: z.string().uuid(), query: z.string().max(2000) }).strict(),
+      z.object({ action: z.literal('remember'), projectId: z.string().uuid(), text: z.string().trim().min(1).max(2000) }).strict(),
+      z.object({ action: z.literal('edit'), projectId: z.string().uuid(), id: z.string().uuid(), previous: z.string().min(1).max(2000), text: z.string().trim().min(1).max(2000) }).strict(),
+      z.object({ action: z.literal('share'), projectId: z.string().uuid(), id: z.string().uuid(), previous: z.string().min(1).max(2000), enabled: z.boolean() }).strict(),
+      z.object({ action: z.literal('forget'), projectId: z.string().uuid(), id: z.string().uuid() }).strict()
+    ]).parse(payload);
+    const project = (await listProjects()).find(row => row.id === request.projectId && !row.ungrouped);
+    if (!project) throw new Error('Project not found');
+    const profile = getConfig().tunnel.profileId ?? 'default';
+    switch (request.action) {
+      case 'recall': return recallProjectMemory(project.id, request.query, profile);
+      case 'remember': return rememberProjectMemory(project.id, request.text, profile);
+      case 'edit':
+      case 'share': return changeProjectMemory(project.id, request.id, request.previous, request, profile);
+      case 'forget': return forgetProjectMemory(project.id, request.id, profile);
+    }
   });
   handle('projects:color', async payload => {
     const { id, color } = z.object({ id: z.string().uuid(), color: z.enum(PROJECT_COLORS).nullable() }).strict().parse(payload);

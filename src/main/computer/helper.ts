@@ -94,6 +94,125 @@ public static class Clf {
   [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
   [DllImport("user32.dll", SetLastError = true)] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
   [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr window);
+  [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(POINT p);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessageW(IntPtr h, uint msg, IntPtr w, string l);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr SendMessageTimeoutW(IntPtr h, uint msg, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr result);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr SendMessageTimeoutW(IntPtr h, uint msg, IntPtr w, string l, uint flags, uint timeout, out IntPtr result);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr SendMessageTimeoutW(IntPtr h, uint msg, IntPtr w, StringBuilder l, uint flags, uint timeout, out IntPtr result);
+  [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr h);
+  const uint BoundedMessageFlags = 0x0001 | 0x0002 | 0x0020; // BLOCK | ABORTIFHUNG | ERRORONEXIT
+  const uint BoundedMessageMs = 500;
+
+  static string NativeClass(IntPtr h) {
+    var name = new StringBuilder(256);
+    return GetClassNameW(h, name, name.Capacity) > 0 ? name.ToString() : "";
+  }
+  static bool IsTextClass(string cls) {
+    return cls.Equals("Edit", StringComparison.OrdinalIgnoreCase) ||
+      cls.StartsWith("RichEdit", StringComparison.OrdinalIgnoreCase) ||
+      cls.StartsWith("WindowsForms10.EDIT.app.", StringComparison.OrdinalIgnoreCase);
+  }
+  public static bool IsVerifiedControl(long handle, long window, int process) {
+    IntPtr h = new IntPtr(handle), w = new IntPtr(window);
+    if (h == w || !IsWindow(h) || !IsWindow(w) || !IsWindowEnabled(h) || GetAncestor(h, 2) != w) return false;
+    uint hp, wp;
+    return GetWindowThreadProcessId(h, out hp) != 0 && GetWindowThreadProcessId(w, out wp) != 0 && hp == wp && hp == (uint)process;
+  }
+  public static bool CanVerifyText(IntPtr h) {
+    int style;
+    return TryReadTextStyle(h, out style);
+  }
+  static bool TryReadTextStyle(IntPtr h, out int style) {
+    style = 0;
+    if (!IsWindow(h) || !IsWindowEnabled(h) || !IsTextClass(NativeClass(h))) return false;
+    // Only a child edit can pass IsVerifiedControl. A failed GWL_STYLE query
+    // returns zero; it must never look like a writable, non-password edit.
+    style = GetWindowLong(h, -16);
+    return (style & 0x40000000) != 0 && (style & 0x20) == 0; // WS_CHILD, !ES_PASSWORD
+  }
+  public static string ReadTextAt(IntPtr h) {
+    if (!CanVerifyText(h)) return null;
+    IntPtr size, copied;
+    if (SendMessageTimeoutW(h, 0x000E, IntPtr.Zero, IntPtr.Zero, BoundedMessageFlags, BoundedMessageMs, out size) == IntPtr.Zero) return null;
+    long n = size.ToInt64();
+    if (n < 0 || n > 65535) return null;
+    // A fixed upper bound avoids falsely accepting a prefix if another writer
+    // grows the text between the length query and WM_GETTEXT.
+    var text = new StringBuilder(65537);
+    if (SendMessageTimeoutW(h, 0x000D, (IntPtr)text.Capacity, text, BoundedMessageFlags, BoundedMessageMs, out copied) == IntPtr.Zero) return null;
+    return copied.ToInt64() <= 65535 && copied.ToInt64() == text.Length ? text.ToString() : null;
+  }
+  public static bool DispatchTextAt(IntPtr h, string text) {
+    if (!CanVerifyText(h) || IsReadOnlyTextControl(h.ToInt64())) return false;
+    IntPtr result;
+    return SendMessageTimeoutW(h, 0x000C, IntPtr.Zero, text, BoundedMessageFlags, BoundedMessageMs, out result) != IntPtr.Zero && result != IntPtr.Zero;
+  }
+  public static int AutoCheckStyle(IntPtr h) {
+    string cls = NativeClass(h);
+    if (!IsWindow(h) || !IsWindowEnabled(h) || (!cls.Equals("Button", StringComparison.OrdinalIgnoreCase) && !cls.StartsWith("WindowsForms10.BUTTON.app.", StringComparison.OrdinalIgnoreCase))) return -1;
+    int style = GetWindowLong(h, -16) & 0xF;
+    return style == 3 || style == 6 ? style : -1; // BS_AUTOCHECKBOX / BS_AUTO3STATE only
+  }
+  public static int ReadCheckAt(IntPtr h) {
+    if (AutoCheckStyle(h) < 0) return -1;
+    IntPtr state;
+    if (SendMessageTimeoutW(h, 0x00F0, IntPtr.Zero, IntPtr.Zero, BoundedMessageFlags, BoundedMessageMs, out state) == IntPtr.Zero) return -1;
+    long n = state.ToInt64();
+    return n >= 0 && n <= 2 ? (int)n : -1;
+  }
+  public static bool DispatchCheckAt(IntPtr h) {
+    if (AutoCheckStyle(h) < 0) return false;
+    IntPtr result;
+    return SendMessageTimeoutW(h, 0x00F5, IntPtr.Zero, IntPtr.Zero, BoundedMessageFlags, BoundedMessageMs, out result) != IntPtr.Zero;
+  }
+
+  // Legacy controls (for example WinForms hosted without a full UIA provider) can be
+  // reachable through Win32 even when UI Automation exposes no ValuePattern for them.
+  // The element's own NativeWindowHandle is used (not a screen point), so the message
+  // reaches the control regardless of window z-order. WM_SETTEXT is the control's own
+  // text channel; it is only used as a fallback after the semantic pattern was tried.
+  public static bool SetTextAt(IntPtr h, string text) {
+    if (h == IntPtr.Zero || !IsWindow(h)) return false;
+    return SendMessageW(h, 0x000C, IntPtr.Zero, text) != IntPtr.Zero;
+  }
+
+  // Same idea for a legacy button: its Win32 class is "Button", whose own click message
+  // (BM_CLICK) runs the real Click handler. Returns false when the handle is not a button,
+  // so the caller can fall back to physical input.
+  public static bool ClickAt(IntPtr h) {
+    if (h == IntPtr.Zero || !IsWindow(h)) return false;
+    var sb = new StringBuilder(64);
+    GetClassNameW(h, sb, 64);
+    // WinForms decorates the native BUTTON class with an application suffix.
+    // Match that exact control family only; never retry after dispatch.
+    string cls = sb.ToString();
+    if (!cls.Equals("Button", StringComparison.OrdinalIgnoreCase) &&
+        !cls.StartsWith("WindowsForms10.BUTTON.app.", StringComparison.OrdinalIgnoreCase)) return false;
+    SendMessageW(h, 0x00F5, IntPtr.Zero, null);
+    return true;
+  }
+
+  // Currency proof for a fallback channel: the native handle must still be a live
+  // window belonging to the exact top-level window (or its owner chain) the element
+  // was resolved from. A recycled or reparented handle fails here instead of
+  // receiving BM_CLICK / WM_SETTEXT meant for a different control.
+  public static bool BelongsToWindow(long handle, long window) {
+    IntPtr h = new IntPtr(handle);
+    IntPtr w = new IntPtr(window);
+    if (h == IntPtr.Zero || w == IntPtr.Zero || !IsWindow(h) || !IsWindow(w)) return false;
+    if (h == w) return true;
+    return OwnedBy(h, w);
+  }
+
+  // A legacy Edit or RichEdit control with ES_READONLY set may expose no UIA
+  // ValuePattern at all, so the ValuePattern.IsReadOnly check never runs for
+  // it. The Win32 style bit is the only read-only signal such a control gives,
+  // and WM_SETTEXT would happily overwrite text the user is not allowed to edit.
+  public static bool IsReadOnlyTextControl(long handle) {
+    int style;
+    // Re-check immediately before dispatch. Unknown is never writable.
+    return !TryReadTextStyle(new IntPtr(handle), out style) || (style & 0x00000800) != 0;
+  }
 
   public struct POINT { public int X, Y; }
   public struct RECT { public int Left, Top, Right, Bottom; }
@@ -117,9 +236,17 @@ public static class Clf {
       throw new InvalidOperationException("DPI_AWARENESS_FAILED: cannot establish per-monitor physical coordinates");
   }
 
+  static uint SendRaw(INPUT[] inputs) {
+    return SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
+  }
+
+  static Exception Blocked(uint sent, int total) {
+    return new Exception("SendInput was blocked (sent " + sent + " of " + total + "). A window running as administrator can refuse synthetic input.");
+  }
+
   static void Send(INPUT[] inputs) {
-    uint sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
-    if (sent != inputs.Length) throw new Exception("SendInput was blocked (sent " + sent + " of " + inputs.Length + "). A window running as administrator can refuse synthetic input.");
+    uint sent = SendRaw(inputs);
+    if (sent != inputs.Length) throw Blocked(sent, inputs.Length);
   }
 
   static INPUT Mouse(uint flags, int dx, int dy, uint data) {
@@ -174,7 +301,28 @@ public static class Clf {
   }
 
   public static void Click(int x, int y, string button, int times) {
+    ClickCore(x, y, button, times, null);
+  }
+
+  // A foreground window may still be covered. An indexed fallback needs the
+  // exact observed child HWND, not another control in the same app or popup.
+  // Moving can change hover/focus/capture; refuse rather than redirect or retry.
+  public static bool ClickElement(int x, int y, string button, int times, long window, int process, IntPtr control) {
+    return ClickCore(x, y, button, times, delegate(bool moved) {
+      if (control == IntPtr.Zero || window <= 0 || process <= 0 || !InputIsFocused(window) ||
+          !IsVerifiedControl(control.ToInt64(), window, process) || !IsWindowVisible(control)) return false;
+      GUITHREADINFO gui = new GUITHREADINFO();
+      gui.cbSize = (uint)Marshal.SizeOf(typeof(GUITHREADINFO));
+      if (!GetGUIThreadInfo(0, ref gui) || gui.capture != IntPtr.Zero) return false;
+      POINT point = new POINT { X = x, Y = y };
+      if (moved && (!GetCursorPos(out point) || point.X != x || point.Y != y)) return false;
+      return WindowFromPoint(point) == control;
+    });
+  }
+
+  static bool ClickCore(int x, int y, string button, int times, Func<bool, bool> check) {
     if (times < 1 || times > 3) throw new ArgumentException("BAD_ACTION: click count must be between 1 and 3");
+    if (check != null && !check(false)) return false;
     Move(x, y);
     uint down, up;
     ButtonFlags(button, out down, out up);
@@ -183,12 +331,16 @@ public static class Clf {
       batch.Add(Mouse(down, 0, 0, 0));
       batch.Add(Mouse(up, 0, 0, 0));
     }
-    try { Send(batch.ToArray()); }
-    catch {
-      // A short SendInput may have accepted a button-down without its matching up.
-      try { Send(new INPUT[] { Mouse(up, 0, 0, 0) }); } catch { }
-      throw;
+    if (check != null && !check(true)) return false;
+    uint sent = SendRaw(batch.ToArray());
+    if (sent != batch.Count) {
+      // Only a button-down SendInput actually accepted needs its matching up. Sending
+      // an up for a press that never happened is itself stray input to whatever window
+      // is under the pointer, so the release is derived from the accepted prefix.
+      if (sent % 2 == 1) { try { Send(new INPUT[] { Mouse(up, 0, 0, 0) }); } catch { } }
+      throw Blocked(sent, batch.Count);
     }
+    return true;
   }
 
   public static void Scroll(int x, int y, int dx, int dy) {
@@ -260,14 +412,31 @@ public static class Clf {
     return i;
   }
 
-  /** Types literal text, layout-independently. */
+  /**
+   * Types literal text, layout-independently.
+   *
+   * A character outside the BMP is two UTF-16 code units, and Windows composes it from
+   * the high surrogate key going down, the low surrogate going down, then the releases in
+   * reverse. Sending down/up per code unit instead delivers two broken half-characters to
+   * apps that compose WM_CHAR pairs (emoji and some CJK arrived as garbage boxes).
+   */
   public static void Type(string text) {
     if (text.IndexOf('\r') >= 0 || text.IndexOf('\n') >= 0)
       throw new InvalidOperationException("MULTILINE_REQUIRES_PASTE: literal multiline text requires the clipboard paste action");
     List<INPUT> batch = new List<INPUT>();
-    foreach (char c in text) {
-      batch.Add(Unicode(c, false));
-      batch.Add(Unicode(c, true));
+    for (int i = 0; i < text.Length; i++) {
+      char c = text[i];
+      if (char.IsHighSurrogate(c) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1])) {
+        char low = text[i + 1];
+        batch.Add(Unicode(c, false));
+        batch.Add(Unicode(low, false));
+        batch.Add(Unicode(low, true));
+        batch.Add(Unicode(c, true));
+        i++;
+      } else {
+        batch.Add(Unicode(c, false));
+        batch.Add(Unicode(c, true));
+      }
       // SendInput caps out on very long batches; flush in chunks.
       if (batch.Count >= 200) { SendText(batch); batch.Clear(); }
     }
@@ -275,16 +444,17 @@ public static class Clf {
   }
 
   static void SendText(List<INPUT> batch) {
-    try { Send(batch.ToArray()); }
-    catch {
-      // A short injection can split a Unicode packet's down/up pair too.
-      List<INPUT> release = new List<INPUT>();
-      foreach (INPUT input in batch) {
-        if ((input.u.ki.dwFlags & KEYEVENTF_KEYUP) == 0) release.Add(Unicode((char)input.u.ki.wScan, true));
-      }
-      try { Send(release.ToArray()); } catch { }
-      throw;
+    uint sent = SendRaw(batch.ToArray());
+    if (sent == batch.Count) return;
+    // A short injection can split a Unicode packet's down/up pair. Every down in the
+    // batch is released; an extra up for a pair that did complete is harmless, a key
+    // left held down is not.
+    List<INPUT> release = new List<INPUT>();
+    foreach (INPUT input in batch) {
+      if ((input.u.ki.dwFlags & KEYEVENTF_KEYUP) == 0) release.Add(Unicode((char)input.u.ki.wScan, true));
     }
+    try { Send(release.ToArray()); } catch { }
+    throw Blocked(sent, batch.Count);
   }
 
   /**
@@ -299,12 +469,19 @@ public static class Clf {
     List<INPUT> up = new List<INPUT>();
     for (int i = 0; i < vks.Length; i++) down.Add(Key(vks[i], false));
     for (int i = vks.Length - 1; i >= 0; i--) up.Add(Key(vks[i], true));
+    Exception failure = null;
     try {
       Send(down.ToArray());
       System.Threading.Thread.Sleep(35);
-    } finally {
-      Send(up.ToArray());
+    } catch (Exception error) {
+      // A blocked press still tries to release: a modifier left physically down would
+      // swallow the person's next keystrokes. The release's own failure must not
+      // replace the original diagnosis, so the first error wins.
+      failure = error;
     }
+    try { Send(up.ToArray()); }
+    catch (Exception error) { if (failure == null) failure = error; }
+    if (failure != null) throw failure;
   }
 
   public static string Cursor() {
@@ -419,6 +596,13 @@ public static class Clf {
     if (!IsWindowVisible(window) || IsIconic(window)) return false;
     IntPtr root = InputRoot(window);
     return root != IntPtr.Zero && GetForegroundWindow() == root;
+  }
+
+  // A live, visible top-level handle. Retrying activation cannot help a dead or hidden
+  // one, so the focus poll refuses those at once instead of spending its whole schedule.
+  public static bool WindowExists(long handle) {
+    IntPtr h = new IntPtr(handle);
+    return h != IntPtr.Zero && IsWindow(h) && IsWindowVisible(h);
   }
 
   public static List<string> RelatedWindows(long handle) {
@@ -580,24 +764,40 @@ function Get-ScreenRect {
 
 function Try-Focus([int64]$id) {
   if ([Clf]::InputIsFocused($id)) { return $true }
+  # Confirmation window per activation attempt, in milliseconds. Activation latency grows
+  # with the work the target does first (restoring a minimized window, initialising a Store
+  # app), so a retry waits longer instead of repeating the same short poll and giving up on
+  # the same evidence. The first poll is unchanged, so a window that comes forward at once
+  # costs nothing extra, and the schedule stays bounded at about three seconds plus backoff.
+  # Initialised here so the function is self-contained; a host may tighten it beforehand.
+  if ($null -eq $script:FocusPollMs) { $script:FocusPollMs = @(250, 750, 2000) }
   # A second attempt follows one input nudge: Windows refuses a background helper the
   # foreground until it has sent input (see NudgeForeground).
   # The app logs each note (desktop focus: …) from the reply's focusNotes.
   $nudged = $false
-  foreach ($attempt in 0, 1) {
-    if ($attempt -eq 1) { $nudged = [Clf]::NudgeForeground() }
+  $total = [Diagnostics.Stopwatch]::StartNew()
+  for ($attempt = 0; $attempt -lt $script:FocusPollMs.Count; $attempt++) {
+    if ($total.ElapsedMilliseconds -ge 5000) { break }
+    if ($attempt -gt 0) {
+      $nudged = [Clf]::NudgeForeground()
+      # Concurrent CoS cursors can steal the foreground between our activation and the
+      # confirmation below; a short bounded backoff lets the other call finish instead of
+      # failing the whole action on a transient race.
+      Start-Sleep -Milliseconds (40 * $attempt)
+    }
     $null = [Clf]::Focus($id)
     # Activation is asynchronous for some windows. Confirm the actual foreground state and
     # stop as soon as it lands, including when SetForegroundWindow returned false. That
     # immediate result does not replace the target's actual foreground postcondition.
+    $budget = [int]$script:FocusPollMs[$attempt]
     $timer = [Diagnostics.Stopwatch]::StartNew()
     do {
       if ([Clf]::InputIsFocused($id)) {
-        if ($attempt -eq 1 -and $null -ne $script:FocusNotes) { [void]$script:FocusNotes.Add("window $id came forward only after an input nudge; Windows refused the first activation") }
+        if ($attempt -gt 0 -and $null -ne $script:FocusNotes) { [void]$script:FocusNotes.Add("window $id came forward only after $attempt retr$(if ($attempt -eq 1) { 'y' } else { 'ies' }) with an input nudge; Windows refused the first activation") }
         return $true
       }
       Start-Sleep -Milliseconds 10
-    } while ($timer.ElapsedMilliseconds -lt 250)
+    } while ($timer.ElapsedMilliseconds -lt $budget)
   }
   if ($null -ne $script:FocusNotes) {
     [void]$script:FocusNotes.Add($(if ($nudged) { "window $id stayed behind after a retry with an input nudge" } else { "window $id stayed behind; Windows refused the input nudge (an elevated window may be in front)" }))
@@ -606,6 +806,11 @@ function Try-Focus([int64]$id) {
 }
 
 function Assert-Focused([int64]$id) {
+  # Retrying cannot make a dead or hidden handle activatable, so refuse before spending the
+  # poll schedule on it. Focus would fail anyway; this only saves the wait.
+  if (-not [Clf]::WindowExists($id)) {
+    throw "FOCUS_FAILED: window $id is not a live visible window. Inspect list_windows before retrying."
+  }
   if (-not (Try-Focus $id)) {
     $foreground = [Clf]::ForegroundId()
     throw "FOCUS_FAILED: requested $id but foreground is $foreground after asking Windows to activate it. Inspect list_windows and the target's owned dialogs before retrying."
@@ -790,6 +995,174 @@ function Get-RequestedClickCount($request) {
   return [int]$value
 }
 
+# Observable state of a control, used as the idempotency guard between engines. If the
+# primary strategy throws after it already changed one of these, the input is treated as
+# delivered and is never repeated on the next engine.
+function Get-UiElementFingerprint($element) {
+  $parts = @()
+  try {
+    $p = $null
+    if ($element.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$p)) { $parts += 'toggle=' + [string]([System.Windows.Automation.TogglePattern]$p).Current.ToggleState }
+  } catch { }
+  try {
+    $p = $null
+    if ($element.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$p)) { $parts += 'selected=' + [string]([System.Windows.Automation.SelectionItemPattern]$p).Current.IsSelected }
+  } catch { }
+  try {
+    $p = $null
+    if ($element.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$p)) { $parts += 'value=' + [string]([System.Windows.Automation.ValuePattern]$p).Current.Value }
+  } catch { }
+  return ($parts -join ';')
+}
+
+function Get-UiErrorMessage($err) {
+  try {
+    $base = $err.Exception.GetBaseException()
+    if ($null -ne $base -and $base.Message) { return [string]$base.Message }
+  } catch { }
+  return [string]$err
+}
+
+# Denial-class failures are never a failover trigger. A read-only value, a window
+# whose app or owner no longer matches the observation, a stale or gone element,
+# a disabled element, a refused activation, and provider access denials all mean
+# the target refused or lost permission for this write; routing the same write
+# through WM_SETTEXT, BM_CLICK or SendInput would only bypass that refusal.
+# Transient pattern failures (a provider throwing while handing out or running
+# a pattern) are not in this class and may still fall over.
+function Test-UiDenialError($err) {
+  try {
+    $base = $err.Exception.GetBaseException()
+    # Providers can surface either managed UIA exceptions or their original COM
+    # HRESULTs: E_ACCESSDENIED, UIA_E_ELEMENTNOTENABLED, UIA_E_ELEMENTNOTAVAILABLE.
+    if ($base -is [System.UnauthorizedAccessException] -or
+        $base -is [System.Windows.Automation.ElementNotAvailableException] -or
+        $base -is [System.Windows.Automation.ElementNotEnabledException] -or
+        $base.HResult -in @(-2147024891, -2147220992, -2147220991)) { return $true }
+  } catch { }
+  $message = Get-UiErrorMessage $err
+  if ($message -match '^(UI_VALUE_READONLY|WINDOW_APP_MISMATCH|RELATED_WINDOW_GONE|STALE_UI_SNAPSHOT|STALE_UI_REF|UI_ELEMENT_GONE|UI_ELEMENT_DISABLED|FOCUS_FAILED|UI_HANDLE_MISMATCH):') { return $true }
+  if ($message -match '(?i)read-?only|access denied|E_ACCESSDENIED|unauthori[sz]ed|permission denied|not writable') { return $true }
+  return $false
+}
+
+function Test-ExactUiValue($actual, [string]$desired) {
+  # Do not cast a missing value to the empty string or equate Unicode variants.
+  return ($actual -is [string] -and [string]::Equals($actual, $desired, [StringComparison]::Ordinal))
+}
+
+function Assert-UiValueWritable($element) {
+  # Use the raw method: PowerShell may mask a throwing property getter as null.
+  # Never treat an unavailable value, default or coercible 0 as writable.
+  $readOnly = $element.GetCurrentPropertyValue([System.Windows.Automation.ValuePattern]::IsReadOnlyProperty, $true)
+  if ($readOnly -isnot [bool]) { throw 'UI_VALUE_UNSUPPORTED: UIA writability could not be confirmed' }
+  if ($readOnly) { throw 'UI_VALUE_READONLY: the referenced element is read-only' }
+}
+
+function Get-VerifiedToggleState($element) {
+  # UIA defaults an unavailable ToggleState to Indeterminate; that is not a
+  # transition. Only accept an explicitly reported member of the UIA enum.
+  $state = $element.GetCurrentPropertyValue([System.Windows.Automation.TogglePattern]::ToggleStateProperty, $true)
+  if ($state -isnot [System.Windows.Automation.ToggleState] -or -not [Enum]::IsDefined([System.Windows.Automation.ToggleState], $state)) {
+    throw 'UI_ACTION_UNSUPPORTED: the current toggle state is unavailable'
+  }
+  return $state
+}
+
+function Get-FingerprintPart([string]$fingerprint, [string]$key) {
+  if ([string]::IsNullOrEmpty($fingerprint)) { return $null }
+  foreach ($part in ($fingerprint -split ';')) {
+    $kv = $part -split '=', 2
+    if ($kv.Count -eq 2 -and $kv[0] -ceq $key) { return [string]$kv[1] }
+  }
+  return $null
+}
+
+# A fingerprint only authorises repeating a non-idempotent click when it covers
+# the state that click was meant to change: toggle state for a toggle, selection
+# for a select, and toggle or selection state for an invoke on a stateful control.
+# An empty or unavailable fingerprint, or one holding only unrelated parts such
+# as a value, proves nothing about whether the primary already delivered.
+function Test-FingerprintCovered([string]$before, [string]$after, $keys) {
+  foreach ($key in $keys) {
+    if ($null -ne (Get-FingerprintPart $before $key) -and $null -ne (Get-FingerprintPart $after $key)) { return $true }
+  }
+  return $false
+}
+
+function Test-FingerprintChanged([string]$before, [string]$after, $keys) {
+  foreach ($key in $keys) {
+    $beforePart = Get-FingerprintPart $before $key
+    $afterPart = Get-FingerprintPart $after $key
+    if ($null -ne $beforePart -and $null -ne $afterPart -and $beforePart -cne $afterPart) { return $true }
+  }
+  return $false
+}
+
+# Immediately-before-the-alternative proof for the Win32 channel. The runtime
+# identity is rechecked when the provider supplies one, the handle is re-read
+# from the element rather than reused from before the primary attempt, and it
+# must still belong to the window the element was resolved from. A zero handle
+# is returned as zero so the caller can use physical input instead; a handle
+# that exists but belongs elsewhere fails closed. No waiting happens here: every
+# check is a single synchronous native read, so the existing per-call timeouts
+# on the helper request remain the only bound.
+function Get-VerifiedNativeHandle($element, [int64]$id, [string]$expectedRuntimeKey, [int]$expectedProcess, [IntPtr]$expectedHandle) {
+  $actualKey = Ui-RuntimeKey $element
+  if (-not $expectedRuntimeKey -or -not $actualKey -or $actualKey -cne $expectedRuntimeKey) {
+    throw 'STALE_UI_REF: the referenced element identity changed before fallback'
+  }
+  $handle = [IntPtr]::Zero
+  try { $handle = [IntPtr]$element.Current.NativeWindowHandle } catch { throw "UI_HANDLE_MISMATCH: cannot read the native handle for window $id before fallback" }
+  if ($handle -eq [IntPtr]::Zero) { return [IntPtr]::Zero }
+  if ($expectedProcess -le 0 -or $element.Current.ProcessId -ne $expectedProcess -or $handle -ne $expectedHandle -or -not $element.Current.IsEnabled -or -not [Clf]::IsVerifiedControl($handle.ToInt64(), $id, $expectedProcess)) {
+    throw "UI_HANDLE_MISMATCH: native handle $handle no longer belongs to window $id"
+  }
+  return $handle
+}
+
+# Re-resolve the exact observed UIA object (including root membership) immediately
+# before and after each independent native mutation. Never rescan by name or bounds.
+function Get-CurrentFallbackHandle($request, [int]$processId, [IntPtr]$originalHandle) {
+  $id = [int64]$request.id
+  Assert-InputOwner $id $request.ownerWindow $request.targetApp $request.ownerApp
+  $fresh = Resolve-UiElement $id ([int]$request.snapshotId) ([string]$request.runtimeKey)
+  return Get-VerifiedNativeHandle $fresh $id ([string]$request.runtimeKey) $processId $originalHandle
+}
+
+function Set-VerifiedNativeValue($request, [int]$processId, [IntPtr]$originalHandle, [string]$desired) {
+  $h = Get-CurrentFallbackHandle $request $processId $originalHandle
+  if ($h -eq [IntPtr]::Zero -or -not [Clf]::CanVerifyText($h)) { throw 'UI_VALUE_UNSUPPORTED: no independently verifiable native edit control' }
+  if ([Clf]::IsReadOnlyTextControl($h.ToInt64())) { throw 'UI_VALUE_READONLY: the referenced element is read-only' }
+  if ($desired.Length -gt 65535 -or $desired.IndexOf([char]0) -ge 0) { throw 'UI_VALUE_UNSUPPORTED: value cannot be verified on the native text channel' }
+  $before = [Clf]::ReadTextAt($h)
+  if ($null -eq $before) { throw 'UI_VALUE_UNSUPPORTED: native text could not be observed before dispatch' }
+  $h = Get-CurrentFallbackHandle $request $processId $originalHandle
+  if ([Clf]::IsReadOnlyTextControl($h.ToInt64())) { throw 'UI_VALUE_READONLY: the referenced element is read-only' }
+  try {
+    $sent = [Clf]::DispatchTextAt($h, $desired)
+    $h = Get-CurrentFallbackHandle $request $processId $originalHandle
+    $after = [Clf]::ReadTextAt($h)
+    if (-not $sent -or -not (Test-ExactUiValue $after $desired)) { throw 'Native value readback did not confirm dispatch' }
+  } catch { throw 'POSTCONDITION_FAILED: native set_value was attempted; delivery is not confirmed. Observe again before any retry.' }
+}
+
+function Invoke-VerifiedNativeCheck($request, [int]$processId, [IntPtr]$originalHandle) {
+  $h = Get-CurrentFallbackHandle $request $processId $originalHandle
+  if ($h -eq [IntPtr]::Zero) { throw 'UI_ACTION_UNSUPPORTED: no independently verifiable native check control' }
+  $style = [Clf]::AutoCheckStyle($h)
+  $before = [Clf]::ReadCheckAt($h)
+  if ($style -lt 0 -or $before -lt 0 -or ($style -eq 3 -and $before -gt 1)) { throw 'UI_ACTION_UNSUPPORTED: native click has no verifiable check-state transition' }
+  $expected = if ($style -eq 3) { 1 - $before } else { ($before + 1) % 3 }
+  $h = Get-CurrentFallbackHandle $request $processId $originalHandle
+  if ([Clf]::AutoCheckStyle($h) -ne $style -or [Clf]::ReadCheckAt($h) -ne $before) { throw 'UI_HANDLE_MISMATCH: native check control changed before dispatch' }
+  try {
+    $sent = [Clf]::DispatchCheckAt($h)
+    $h = Get-CurrentFallbackHandle $request $processId $originalHandle
+    if (-not $sent -or [Clf]::AutoCheckStyle($h) -ne $style -or [Clf]::ReadCheckAt($h) -ne $expected) { throw 'Native check-state readback did not confirm dispatch' }
+  } catch { throw 'POSTCONDITION_FAILED: native click was attempted; delivery is not confirmed. Observe again before any retry.' }
+}
+
 function Act-UiElement($request) {
   $action = [string]$request.action
   if ($action -notin $script:UiActionNames -and $action -notin @('click','set_value')) {
@@ -799,51 +1172,171 @@ function Act-UiElement($request) {
   Assert-InputOwner $id $request.ownerWindow $request.targetApp $request.ownerApp
   $element = Resolve-UiElement $id ([int]$request.snapshotId) ([string]$request.runtimeKey)
   if (-not $element.Current.IsEnabled) { throw "UI_ELEMENT_DISABLED: the referenced element is disabled" }
+  $originalHandle = [IntPtr]::Zero
+  $originalProcess = 0
+  try { $originalHandle = [IntPtr]$element.Current.NativeWindowHandle; $originalProcess = [int]$element.Current.ProcessId } catch { }
+  $evidence = $null
   if ($action -eq 'set_value') {
+    $desired = [string]$request.value
     $pattern = $null
-    if (-not $element.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern)) {
-      throw "UI_VALUE_UNSUPPORTED: the referenced element does not expose ValuePattern"
+    $hasValue = $false
+    $patternError = $null
+    try { $hasValue = $element.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pattern) } catch { $hasValue = $false; $patternError = $_ }
+    if (-not $hasValue) {
+      # The control exposes no ValuePattern (legacy WinForms/MSAA providers often report
+      # only generic panes). The control's own Win32 text channel is the only engine left,
+      # and no UIA write was dispatched. A denial-class pattern failure still must not
+      # authorise that write: a refusal is a refusal on every engine.
+      if ($null -ne $patternError -and (Test-UiDenialError $patternError)) { throw $patternError }
+      $evidence = @{ attempted = @(); failed = $null; used = $null; partial = $false }
+      if ($null -ne $patternError) { $evidence.attempted += 'uia'; $evidence.failed = 'uia' }
+      Set-VerifiedNativeValue $request $originalProcess $originalHandle $desired
+      $evidence.attempted += 'win32'; $route = 'win32'; $evidence.used = 'win32'; $evidence.verified = $true
+    } else {
+      $evidence = @{ attempted = @('uia'); failed = $null; used = $null; partial = $false }
+      $dispatched = $false
+      # Outside the fallback catch: inability to establish writability is not a failover trigger.
+      Assert-UiValueWritable $element
+      try {
+        $value = [System.Windows.Automation.ValuePattern]$pattern
+        Assert-InputOwner $id $request.ownerWindow $request.targetApp $request.ownerApp
+        $dispatched = $true
+        $value.SetValue($desired)
+        if (-not (Test-ExactUiValue $value.Current.Value $desired)) { throw 'POSTCONDITION_FAILED: UIA set_value did not produce the requested value' }
+        $route = 'uia'; $evidence.used = 'uia'; $evidence.verified = $true
+      } catch {
+        $primaryError = $_
+        $evidence.failed = 'uia'
+        # Denials are not failover triggers. A WINDOW_APP_MISMATCH or
+        # RELATED_WINDOW_GONE thrown by the owner assertion inside this try,
+        # and provider access denials raised by
+        # SetValue itself all surface unchanged; WM_SETTEXT must never bypass them.
+        if (Test-UiDenialError $primaryError) { throw $primaryError }
+        # Idempotency: the primary may have applied the value before failing. Re-read the
+        # control and never send the same value twice when it already landed.
+        $current = $null
+        try { $current = $value.Current.Value } catch { $current = $null }
+        if ($dispatched -and (Test-ExactUiValue $current $desired)) {
+          $route = 'uia'; $evidence.used = 'uia'; $evidence.partial = $true; $evidence.verified = $true
+        } elseif ($dispatched) {
+          throw 'POSTCONDITION_FAILED: UIA set_value was attempted; delivery is not confirmed. Observe again before any retry.'
+        } else {
+          # Confirm explicit writability again before considering the native path.
+          Assert-UiValueWritable $element
+          Set-VerifiedNativeValue $request $originalProcess $originalHandle $desired
+          $evidence.attempted += 'win32'; $route = 'win32'; $evidence.used = 'win32'; $evidence.verified = $true
+        }
+      }
     }
-    $value = [System.Windows.Automation.ValuePattern]$pattern
-    if ($value.Current.IsReadOnly) { throw "UI_VALUE_READONLY: the referenced element is read-only" }
-    Assert-InputOwner $id $request.ownerWindow $request.targetApp $request.ownerApp
-    $value.SetValue([string]$request.value)
-    $route = 'uia'
   } elseif ($action -eq 'click') {
     $button = if ($request.button) { [string]$request.button } else { 'left' }
     $count = Get-RequestedClickCount $request
     if ($button -notin @('left','right','middle') -or $count -lt 1 -or $count -gt 3) { throw 'BAD_ACTION: unsupported click button or count' }
     $semanticClick = $button -eq 'left' -and $count -eq 1
     $pattern = $null
-    if ($semanticClick -and $element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
-      Assert-InputOwner $id $request.ownerWindow $request.targetApp $request.ownerApp
-      ([System.Windows.Automation.InvokePattern]$pattern).Invoke()
-      $route = 'uia'
-    } elseif ($semanticClick -and $element.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) {
-      Assert-InputOwner $id $request.ownerWindow $request.targetApp $request.ownerApp
-      ([System.Windows.Automation.TogglePattern]$pattern).Toggle()
-      $route = 'uia'
-    } elseif ($semanticClick -and $element.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern)) {
-      Assert-InputOwner $id $request.ownerWindow $request.targetApp $request.ownerApp
-      ([System.Windows.Automation.SelectionItemPattern]$pattern).Select()
-      $route = 'uia'
+    $primary = $null
+    $primaryKind = $null
+    $primaryError = $null
+    try {
+      if ($semanticClick -and $element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) {
+        $primary = { ([System.Windows.Automation.InvokePattern]$pattern).Invoke() }
+        $primaryKind = 'invoke'
+      } elseif ($semanticClick -and $element.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) {
+        $primary = { ([System.Windows.Automation.TogglePattern]$pattern).Toggle() }
+        $primaryKind = 'toggle'
+      } elseif ($semanticClick -and $element.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$pattern)) {
+        $primary = { ([System.Windows.Automation.SelectionItemPattern]$pattern).Select() }
+        $primaryKind = 'select'
+      }
+    } catch {
+      # A provider may throw while merely handing out a pattern. That is a primary-engine
+      # failure too, and the next engine still gets a chance, unless the failure is a
+      # denial: a refused or no-longer-owned target never becomes a BM_CLICK or a
+      # physical click just because the pattern request was refused.
+      if (Test-UiDenialError $_) { throw }
+      $primaryError = $_
+    }
+    if ($null -ne $primary -or $null -ne $primaryError) {
+      $evidence = @{ attempted = @('uia'); failed = $null; used = $null; partial = $false }
+      $dispatched = $false
+      if ($null -ne $primary) {
+        try {
+          Assert-InputOwner $id $request.ownerWindow $request.targetApp $request.ownerApp
+          $dispatched = $true
+          & $primary
+          $route = 'uia'; $evidence.used = 'uia'
+        } catch {
+          if (Test-UiDenialError $_) { throw }
+          $primaryError = $_
+        }
+      }
+      if ($null -ne $primaryError) {
+        $evidence.failed = 'uia'
+        # A state snapshot cannot exclude a deferred UIA operation or unrelated
+        # side effects. Once invocation started there is no safe second dispatch.
+        if ($dispatched) { throw 'POSTCONDITION_FAILED: UIA click was attempted; delivery is not confirmed. Observe again before any retry.' }
+        Invoke-VerifiedNativeCheck $request $originalProcess $originalHandle
+        $evidence.attempted += 'win32'; $route = 'win32'; $evidence.used = 'win32'; $evidence.verified = $true
+      }
     } else {
-      # A semantic control without InvokePattern has to fall back to physical input. Make
-      # that last resort explicit and safe: the referenced window, not an overlay at the
-      # same desktop coordinates, must be foreground before the pointer goes down.
-      Assert-Focused $id
-      $r = $element.Current.BoundingRectangle
-      if ($r.Width -le 0 -or $r.Height -le 0) { throw "UI_ELEMENT_OFFSCREEN: the referenced element has no clickable bounds" }
+      $evidence = @{ attempted = @(); failed = $null; used = $null; partial = $false }
+      # No semantic pattern was available: a verified native checkbox is an
+      # independent mechanism. Ordinary physical clicks retain their own route.
+      if ($semanticClick -and $originalHandle -ne [IntPtr]::Zero -and [Clf]::AutoCheckStyle($originalHandle) -ge 0) {
+        Invoke-VerifiedNativeCheck $request $originalProcess $originalHandle
+        $evidence.attempted += 'win32'; $route = 'win32'; $evidence.used = 'win32'; $evidence.verified = $true
+      } else {
+        if ($originalHandle -eq [IntPtr]::Zero -or $originalHandle.ToInt64() -eq $id -or $originalProcess -le 0) {
+          throw 'STALE_UI_REF: indexed physical click requires an independently verifiable child window'
+        }
+        Assert-Focused $id
+        $h = Get-CurrentFallbackHandle $request $originalProcess $originalHandle
+        $r = $element.Current.BoundingRectangle
+        if ($r.Width -le 0 -or $r.Height -le 0) { throw "UI_ELEMENT_OFFSCREEN: the referenced element has no clickable bounds" }
+        Assert-InputOwner $id $request.ownerWindow $request.targetApp $request.ownerApp
+        $cx = [int][Math]::Round($r.X + $r.Width / 2); $cy = [int][Math]::Round($r.Y + $r.Height / 2)
+        if (-not [Clf]::ClickElement($cx, $cy, $button, $count, $id, $originalProcess, $h)) {
+          throw 'FOCUS_FAILED: physical click target obscured or changed; no button was sent. Observe again.'
+        }
+        $evidence.attempted += 'sendinput'; $route = 'sendinput'; $evidence.used = 'sendinput'
+      }
+    }
+  } elseif ($action -eq 'toggle') {
+    # Explicit Toggle has an equivalent, observable native auto-checkbox action.
+    # Other secondary actions have no generally equivalent Win32 postcondition.
+    $pattern = $null
+    $hasToggle = $false
+    $patternError = $null
+    try { $hasToggle = $element.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pattern) } catch { $patternError = $_ }
+    if (-not $hasToggle) {
+      if ($null -ne $patternError -and (Test-UiDenialError $patternError)) { throw $patternError }
+      $evidence = @{ attempted = @(); failed = $null; used = $null; partial = $false }
+      if ($null -ne $patternError) { $evidence.attempted += 'uia'; $evidence.failed = 'uia' }
+      Invoke-VerifiedNativeCheck $request $originalProcess $originalHandle
+      $evidence.attempted += 'win32'; $route = 'win32'; $evidence.used = 'win32'; $evidence.verified = $true
+    } else {
+      $toggle = [System.Windows.Automation.TogglePattern]$pattern
+      if ($null -eq $toggle) { throw 'UI_ACTION_UNSUPPORTED: toggle pattern unavailable' }
+      $before = Get-VerifiedToggleState $element
       Assert-InputOwner $id $request.ownerWindow $request.targetApp $request.ownerApp
-      [Clf]::Click([int][Math]::Round($r.X + $r.Width / 2), [int][Math]::Round($r.Y + $r.Height / 2), $button, $count)
-      $route = 'sendinput'
+      try {
+        $toggle.Toggle()
+        $fresh = Resolve-UiElement $id ([int]$request.snapshotId) ([string]$request.runtimeKey)
+        $freshPattern = [System.Windows.Automation.TogglePattern]$fresh.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+        if ($null -eq $freshPattern) { throw 'Toggle pattern lost' }
+        $after = Get-VerifiedToggleState $fresh
+        if ($after -eq $before) { throw 'Toggle state unchanged' }
+      } catch { throw 'POSTCONDITION_FAILED: UIA toggle was attempted; delivery is not confirmed. Observe again before any retry.' }
+      $route = 'uia'
+      $evidence = @{ attempted = @('uia'); failed = $null; used = 'uia'; partial = $false; verified = $true }
     }
   } else {
     Assert-InputOwner $id $request.ownerWindow $request.targetApp $request.ownerApp
     Invoke-UiAction $element $action
     $route = 'uia'
+    $evidence = @{ attempted = @('uia'); failed = $null; used = 'uia'; partial = $false }
   }
-  return @{ runtimeKey = (Ui-RuntimeKey $element); name = [string]$element.Current.Name; route = $route }
+  return @{ runtimeKey = (Ui-RuntimeKey $element); name = [string]$element.Current.Name; route = $route; failover = $evidence }
 }
 
 function Find-UiElements($request) {
@@ -1165,6 +1658,7 @@ function Handle-Request($request) {
       $result.runtimeKey = $ui.runtimeKey
       $result.name = $ui.name
       $result.route = $ui.route
+      $result.failover = $ui.failover
     }
     'capture' {
       $capture = Capture-Target $request $null
@@ -1221,7 +1715,13 @@ function Handle-Request($request) {
     }
     'focus' {
       $id = [int64]$request.id
-      $result.focused = (Try-Focus $id)
+      # A closed or hidden window cannot be activated; answer at once instead of polling.
+      if ([Clf]::WindowExists($id)) {
+        $result.focused = (Try-Focus $id)
+      } else {
+        if ($null -ne $script:FocusNotes) { [void]$script:FocusNotes.Add("window $id is not a live visible window; nothing to activate") }
+        $result.focused = $false
+      }
       $result.foreground = [Clf]::ForegroundId()
     }
     'act' {
@@ -1248,10 +1748,12 @@ function Handle-Request($request) {
         }
       }
       $routes = @()
+      $failovers = @()
       $launches = @()
       $completed = 0
       for ($index = 0; $index -lt $request.actions.Count; $index++) {
         $a = $request.actions[$index]
+        $actionFailover = $null
         try {
           $actionTarget = if ($a.type -in @('click_ui','set_value_ui','ui_action','focus')) { [int64]$a.window } elseif ($request.targetWindow) { [int64]$request.targetWindow } elseif ($request.frame.window) { [int64]$request.frame.window } else { 0 }
           Assert-InputOwner $actionTarget $request.ownerWindow $request.targetApp $request.ownerApp
@@ -1268,15 +1770,15 @@ function Handle-Request($request) {
           switch ($a.type) {
             'click_ui' {
               $ui = Act-UiElement @{ id = $a.window; snapshotId = $a.snapshotId; runtimeKey = $a.runtimeKey; action = 'click'; button = $a.button; count = (Get-RequestedClickCount $a); ownerWindow = $request.ownerWindow; targetApp = $request.targetApp; ownerApp = $request.ownerApp }
-              $routes += $ui.route
+              $routes += $ui.route; $actionFailover = $ui.failover
             }
             'set_value_ui' {
               $ui = Act-UiElement @{ id = $a.window; snapshotId = $a.snapshotId; runtimeKey = $a.runtimeKey; action = 'set_value'; value = $a.value; ownerWindow = $request.ownerWindow; targetApp = $request.targetApp; ownerApp = $request.ownerApp }
-              $routes += $ui.route
+              $routes += $ui.route; $actionFailover = $ui.failover
             }
             'ui_action' {
               $ui = Act-UiElement @{ id = $a.window; snapshotId = $a.snapshotId; runtimeKey = $a.runtimeKey; action = $a.action; ownerWindow = $request.ownerWindow; targetApp = $request.targetApp; ownerApp = $request.ownerApp }
-              $routes += $ui.route
+              $routes += $ui.route; $actionFailover = $ui.failover
             }
             'launch_app' {
               $launches += Launch-WindowsApp @{ app = $a.app }
@@ -1293,6 +1795,7 @@ function Handle-Request($request) {
             default        { throw "BAD_ACTION: Unknown action: $($a.type)" }
           }
           $completed += 1
+          $failovers += $actionFailover
         } catch {
           $message = $_.Exception.Message
           $code = 'HELPER_ERROR'
@@ -1316,6 +1819,7 @@ function Handle-Request($request) {
       $result.foreground = [Clf]::ForegroundId()
       $result.completed_count = $completed
       $result.routes = @($routes)
+      $result.failovers = @($failovers)
       $result.launches = @($launches)
     }
     default { throw "BAD_REQUEST: Unknown op: $($request.op)" }

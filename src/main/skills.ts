@@ -33,7 +33,8 @@ type FileIdentity = {
   ctimeMs: number;
 };
 
-type SkillRecord = SkillDocument & { identity: FileIdentity; revision: string };
+type CatalogRecord = { summary: SkillSummary; identity: FileIdentity; revision: string; real: string };
+type SkillRecord = CatalogRecord & SkillDocument;
 
 const MAX_LIBRARY_ENTRIES = 256;
 const SKILL_FILENAME = 'SKILL.md';
@@ -43,8 +44,7 @@ const WINDOWS_RESERVED_ID = /^(?:con|prn|aux|nul|conin\$|conout\$|com[0-9]|lpt[0
 const SIMPLE_SCALAR_UNSAFE = /^(?:[\[\]{}|>&*!%@`]|[-?:]\s)|:\s/;
 
 let root: string | null = null;
-let catalog: SkillSummary[] = [];
-let catalogRevisions = new Map<string, string>();
+let catalog: CatalogRecord[] = [];
 let disabledSkills = new Set<string>();
 let operations: Promise<unknown> = Promise.resolve();
 
@@ -242,7 +242,9 @@ async function assertManagedRoot(candidate: string): Promise<FileIdentity> {
   return identityOf(stat);
 }
 
-async function recordAt(candidateRoot: string, id: string): Promise<SkillRecord | null> {
+function recordAt(candidateRoot: string, id: string): Promise<SkillRecord | null>;
+function recordAt(candidateRoot: string, id: string, cached: CatalogRecord | undefined): Promise<CatalogRecord | null>;
+async function recordAt(candidateRoot: string, id: string, cached?: CatalogRecord): Promise<SkillRecord | CatalogRecord | null> {
   if (!validSkillId(id)) return null;
   const directory = path.join(candidateRoot, id);
   const filename = path.join(directory, SKILL_FILENAME);
@@ -268,10 +270,12 @@ async function recordAt(candidateRoot: string, id: string): Promise<SkillRecord 
     // Once a linked package has been approved, read the canonical file itself. Opening through
     // the alias here would leave a retarget window between realpath() and open(). The alias is
     // still checked again below so a concurrent retarget invalidates the record.
-    const snapshot = await readTextSnapshot(fileReal);
+    const fileIdentity = identityOf(fileStat);
+    const reuse = cached && sameNativePath(cached.real, fileReal) && sameIdentity(cached.identity, fileIdentity);
+    const snapshot = reuse ? null : await readTextSnapshot(fileReal);
     const currentFile = identityOf(await fs.lstat(filename));
     const currentDirectory = identityOf(await fs.lstat(directory));
-    if (!sameIdentity(snapshot.identity, currentFile) ||
+    if (!sameIdentity(snapshot?.identity ?? fileIdentity, currentFile) ||
         !sameIdentity(identityOf(directoryStat), currentDirectory)) return null;
     const currentReal = process.platform === 'win32' ? await rawRealpathNative(filename) : await fs.realpath(filename);
     if (!sameNativePath(currentReal, path.join(directoryReal, SKILL_FILENAME))) return null;
@@ -281,10 +285,13 @@ async function recordAt(candidateRoot: string, id: string): Promise<SkillRecord 
       const currentLink = await approvedManagedSkillLink(candidateRoot, id, config.roots);
       if (!currentLink || !sameSkillLink(linked, currentLink)) return null;
     }
+    if (!snapshot && cached) return cached;
+    if (!snapshot) return null;
     const metadata = metadataFor(snapshot.text, id);
     return {
       summary: { id, ...metadata, path: `/skills/${id}/${SKILL_FILENAME}` },
       text: snapshot.text,
+      real: fileReal,
       identity: snapshot.identity,
       revision: createHash('sha256').update(snapshot.bytes).digest('hex')
     };
@@ -307,12 +314,13 @@ async function directoryNames(candidateRoot: string): Promise<string[]> {
   return names;
 }
 
-async function scan(candidateRoot: string): Promise<SkillRecord[]> {
+async function scan(candidateRoot: string, reuseMetadata = false): Promise<CatalogRecord[]> {
   const rootBefore = await assertManagedRoot(candidateRoot);
-  const records: SkillRecord[] = [];
+  const cached = new Map(reuseMetadata ? catalog.map(record => [record.summary.id, record] as const) : []);
+  const records: CatalogRecord[] = [];
   for (const name of await directoryNames(candidateRoot)) {
     if (!validSkillId(name)) continue;
-    const record = await recordAt(candidateRoot, name);
+    const record = await recordAt(candidateRoot, name, cached.get(name));
     if (!record) continue;
     records.push(record);
     if (records.length > MAX_SKILLS) throw new Error('The Skills library supports at most 128 skills');
@@ -352,10 +360,13 @@ async function recoverSkillBackups(candidateRoot: string): Promise<void> {
   }
 }
 
-function publish(records: SkillRecord[]): void {
-  const enabled = records.filter(record => !disabledSkills.has(record.summary.id));
-  catalog = enabled.map(record => ({ ...record.summary }));
-  catalogRevisions = new Map(enabled.map(record => [record.summary.id, record.revision]));
+function publish(records: CatalogRecord[]): void {
+  // Keep metadata only; enabled state remains owned by the separate durable registry.
+  catalog = records.map(({ summary, identity, revision, real }) => ({ summary: { ...summary }, identity, revision, real }));
+}
+
+function enabledCatalog(): CatalogRecord[] {
+  return catalog.filter(record => !disabledSkills.has(record.summary.id));
 }
 
 /** Owner of persistent managed Skill enablement. Never rewrite source packages.
@@ -455,7 +466,7 @@ export async function readSkillTextSnapshot(filename: string): Promise<{ bytes: 
 export function initSkillsPath(userData: string): Promise<void> {
   return serial(async () => {
     if (!path.isAbsolute(userData)) throw new Error('Skills storage requires an absolute user-data path');
-    root = null; catalog = []; catalogRevisions = new Map(); disabledSkills = new Set();
+    root = null; catalog = []; disabledSkills = new Set();
     await fs.mkdir(userData, { recursive: true });
     const realUserData = process.platform === 'win32' ? await rawRealpathNative(userData) : await fs.realpath(userData);
     const candidate = path.join(realUserData, 'skills');
@@ -476,15 +487,22 @@ export function listSkills(): Promise<SkillSummary[]> {
     if (!root) return [];
     const records = await scan(requiredRoot());
     publish(records);
-    return catalog.map(summary => ({ ...summary }));
+    return enabledCatalog().map(record => ({ ...record.summary }));
   });
 }
 
-/** Metadata already published by init/import/update. Never rescans SKILL.md at send time. */
+/** Published metadata only; a frozen delivery never refreshes its selected revision. */
 export function skillCatalogSnapshot(): Array<SkillSummary & { revision: string }> {
-  return catalog.flatMap(summary => {
-    const revision = catalogRevisions.get(summary.id);
-    return revision ? [{ ...summary, revision }] : [];
+  return enabledCatalog().map(({ summary, revision }) => ({ ...summary, revision }));
+}
+
+/** Fresh admission validates identities and reads only new or changed SKILL.md bodies.
+ * Use the same serialized store and path checks as explicit catalog refresh. */
+export function refreshSkillRoutingCatalog(): Promise<Array<SkillSummary & { revision: string }>> {
+  return serial(async () => {
+    if (!root) return [];
+    publish(await scan(requiredRoot(), true));
+    return skillCatalogSnapshot();
   });
 }
 
@@ -516,12 +534,8 @@ export function setManagedSkillEnabled(id: string, enabled: boolean): Promise<Ma
     else next.add(id);
     if (next.has(id) !== disabledSkills.has(id)) await writeDisabledSkills(directory, next);
     disabledSkills = next;
-    // The durable toggle has committed. A subsequent scan failure cannot leave the
-    // old enabled catalog advertising a now-disabled Skill to an active model turn.
-    if (!enabled) {
-      catalog = catalog.filter(summary => summary.id !== id);
-      catalogRevisions.delete(id);
-    }
+    // The durable toggle has committed. Every catalog projection filters by disabledSkills,
+    // even if the following scan fails.
     const records = await scan(directory);
     publish(records);
     const result: ManagedSkill[] = [];
@@ -960,22 +974,23 @@ export function skillCatalogInstructions(): string {
     'Skills are text at /skills/<id>/SKILL.md. Use them when requested. Leading /<id> or /prompt <id> inserts the full skill before project AGENTS.md.',
     'Install or maintain requested skills with the file and command tools. Skills add no tools or hooks and never change the project working directory.'
   ];
-  if (!catalog.length) lines.push('No skills are installed.');
+  const summaries = enabledCatalog().map(record => record.summary);
+  if (!summaries.length) lines.push('No skills are installed.');
   else {
     const rowsBudget = 7_000;
     let rowsChars = 0;
-    for (let index = 0; index < catalog.length; index++) {
-      const summary = catalog[index]!;
+    for (let index = 0; index < summaries.length; index++) {
+      const summary = summaries[index]!;
       const line = `- ${JSON.stringify({
         id: summary.id,
         name: summary.name,
         description: oneLine(summary.description, 160)
       })}`;
-      const remaining = catalog.length - index - 1;
+      const remaining = summaries.length - index - 1;
       const omitted = remaining > 0 ? `- ${remaining} more skills are installed; read /skills to list them.` : '';
       const added = (rowsChars ? 1 : 0) + line.length + (omitted ? 1 + omitted.length : 0);
       if (rowsChars + added > rowsBudget) {
-        lines.push(`- ${catalog.length - index} more skills are installed; read /skills to list them.`);
+        lines.push(`- ${summaries.length - index} more skills are installed; read /skills to list them.`);
         break;
       }
       lines.push(line);

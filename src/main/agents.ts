@@ -868,16 +868,34 @@ function familyForAddress(runId: string): Family | null {
 function exactCaller(input: Caller): Caller {
   // Every ownership gate passes through here: a key two native chats both claimed, even while
   // this call was awaiting, identifies nobody.
-  const caller = input.providerSessionKey && providerSessionConflicting(input.providerSessionKey)
+  let caller = input.providerSessionKey && providerSessionConflicting(input.providerSessionKey)
     ? { ...input, providerSessionKey: null } : input;
+  // A key a page has proven to belong to a different conversation than the one this call
+  // carries cannot also make it that other conversation's prime: one call, one identity.
+  // The carried conversation is the per-call evidence, so the stale key gives way — keeping
+  // both would let the key alone claim a provider-owned family over a worker's own chat.
+  if (caller.conversationId && validProviderSessionKey(caller.providerSessionKey)) {
+    const proven = providerSessionOwner(caller.providerSessionKey);
+    if (proven && proven.conversationId !== caller.conversationId) {
+      caller = { ...caller, providerSessionKey: null };
+    }
+  }
+  // The transport supports clients without a request id (D8). For those clients the
+  // authenticated provider principal is the only available proof. If a request id exists,
+  // ingress must first register it with the correlation owner; a known key alone must not
+  // bypass a missing or rejected request proof after a family has been attached to a page.
+  if (!caller.conversationId && !caller.requestId && validProviderSessionKey(caller.providerSessionKey)) {
+    const owner = providerSessionOwner(caller.providerSessionKey);
+    if (owner) caller = { ...caller, conversationId: owner.conversationId, sessionId: caller.sessionId ?? owner.sessionId };
+  }
   const proof = requestCorrelation(caller.requestId);
   if (!proof) return caller;
   const providerMatches = !caller.providerSessionKey || requestCorrelationMatchesProviderSession(proof, caller.providerSessionKey);
   if (!providerMatches) return { ...caller, conversationId: proof.conversationId, sessionId: proof.sessionId, providerSessionKey: null };
-  return {
-    ...caller,
-    ...(!caller.conversationId ? { conversationId: proof.conversationId, sessionId: proof.sessionId } : {})
-  };
+  // The exact proof for *this* request outranks any conversationId merely carried on the
+  // caller: a stale or wrong carried id must never file this call under another worker
+  // (or another prime's family) when the page has named this request's own conversation.
+  return { ...caller, conversationId: proof.conversationId, sessionId: proof.sessionId };
 }
 
 function hasCallerIdentity(caller: Caller): boolean {
@@ -897,8 +915,16 @@ export function validProviderSessionKey(value: unknown): value is string {
 function ownsPrime(caller: Caller, owner: FamilyOwner): boolean {
   if (owner.localOwnerId) return hasCallerIdentity(caller) && caller.localOwnerId === owner.localOwnerId;
   if (caller.localOwnerId) return false;
-  if (owner.primeProviderSessionKey) return validProviderSessionKey(caller.providerSessionKey) &&
-    caller.providerSessionKey === owner.primeProviderSessionKey;
+  if (owner.primeProviderSessionKey) {
+    if (!validProviderSessionKey(caller.providerSessionKey) ||
+        caller.providerSessionKey !== owner.primeProviderSessionKey) return false;
+    // Late native proof can identify a provisional provider prime as an existing worker.
+    // Fence its old authority immediately, even before the asynchronous parent repair.
+    // A provider-only lookup may veto a conflicting role, never authenticate a new request.
+    const chat = caller.conversationId ?? providerSessionOwner(caller.providerSessionKey)?.conversationId;
+    return !chat || !(isWorkerConversation(chat) || retiredWorkerForConversation(chat) ||
+      retiredManagedWorkerConversations.has(chat));
+  }
   // Once attached, only the current frontend owns the fleet. In particular, an old request
   // from A cannot recover prime authority after the durable session has moved to B.
   if (owner.primeConversationId) return caller.conversationId === owner.primeConversationId;
@@ -1491,7 +1517,16 @@ export function agentForCaller(caller: Caller): string | null {
  */
 export function agentForFinishCaller(caller: Caller): string | null {
   if (!getConfig().multiAgent.enabled) return null;
-  return (resolve(caller) ?? retiredAgent(caller))?.info.id ?? null;
+  // The retired/dormant lookups read a conversation id, so the exact caller (provider-session
+  // fallback included) must be settled first — a raw provider-only caller has none to read,
+  // and its finish retry after a lost result would resolve to nobody.
+  const exact = exactCaller(caller);
+  const agent = resolve(exact) ?? retiredAgent(exact);
+  if (agent) return agent.info.id;
+  // Parking the run after that finish must not lose the retry either: a stopped dormant
+  // worker is still the finish caller, exactly as finishTarget() recognises it.
+  const dormant = dormantAgentForConversation(exact.conversationId)?.agent;
+  return dormant?.info.role === 'worker' && hasStopped(dormant.info.state) ? dormant.info.id : null;
 }
 
 /**
@@ -1539,8 +1574,12 @@ export function identify(caller: Caller): AgentInfo {
   const active = resolve(caller);
   if (active) return { ...active.info };
   const dormant = dormantRunForCaller(caller);
-  const prime = dormant?.agents.get(PRIME_ID);
-  if (prime) return { ...prime.info };
+  // A parked caller is the member it actually is — prime if it owns the family, otherwise
+  // the worker its conversation is bound to. Answering with the prime for a dormant worker
+  // would file that worker's calls (and workspace) under the prime.
+  const member = dormant && (ownsPrime(caller, dormant) ? dormant.agents.get(PRIME_ID) :
+    [...dormant.agents.values()].find(agent => agent.info.role === 'worker' && agent.info.conversationId === caller.conversationId));
+  if (member) return { ...member.info };
   if (runs.size > 0) throw busyFor(caller);
   if (requestOnlyCaller(caller)) throw new NoChatError();
   throw new AgentError(
@@ -2322,6 +2361,9 @@ export function spawn(input: SpawnInput, options: SpawnOptions = {}): SpawnResul
   if (callerChat && (isWorkerConversation(callerChat) || retiredWorkerForConversation(callerChat) ||
       retiredManagedWorkerConversations.has(callerChat))) {
     throw new AgentError('WORKTREE_OWNER_UNAVAILABLE: retired worker conversations cannot create new prime runs or workers.');
+  }
+  if (keyConversation && input.caller.requestId && !conversationId) {
+    throw new NoChatError();
   }
   if (input.caller.runId && !run && !dormantRunForCaller(input.caller)) throw busyFor(input.caller);
   const becamePrime = run === null;
@@ -3821,6 +3863,9 @@ export function claimWorkerRevival(id: string, conversationId: string, runId?: s
   const run = scopedRun(runId);
   const agent = run?.agents.get(id);
   if (!agent || agent.info.state !== 'waking' || agent.info.conversationId !== conversationId) return false;
+  // A sent wake can stay in "waking" until the first turn. Its payload must not be
+  // re-claimed even by a second command arriving in the same millisecond.
+  if (agent.info.lastRevivalCommandId) return false;
   if (!agent.info.revivable) return true;
   agent.info.revivable = false;
   changed('critical');
@@ -3831,7 +3876,8 @@ export function claimWorkerRevival(id: string, conversationId: string, runId?: s
 export function rollbackWorkerRevivalClaim(id: string, conversationId: string, runId?: string): boolean {
   const run = scopedRun(runId);
   const agent = run?.agents.get(id);
-  if (!agent || agent.info.state !== 'waking' || agent.info.conversationId !== conversationId || agent.info.revivable) {
+  if (!agent || agent.info.state !== 'waking' || agent.info.conversationId !== conversationId ||
+      agent.info.revivable || agent.info.lastRevivalCommandId) {
     return false;
   }
   agent.info.revivable = true;
@@ -3867,7 +3913,8 @@ export function workerRevivalDeliveredSince(
   const run = scopedRun(runId);
   const agent = run?.agents.get(id);
   if (!agent || !conversationId || agent.info.conversationId !== conversationId) return false;
-  if (commandId && agent.info.lastRevivalCommandId === commandId) return true;
+  // Never certify an unrelated command using the offer time of a known command.
+  if (agent.info.lastRevivalCommandId) return agent.info.lastRevivalCommandId === commandId;
   // Backward-compatible evidence for a snapshot written between introduction of durable
   // revival offers and the exact command-id marker. New sends always take the exact branch.
   //
@@ -3918,7 +3965,7 @@ function planRevivalText(agent: Agent): { text: string; messageIds: string[] } {
 
 type WorkerAssignment = Pick<
   AgentInfo,
-  'label' | 'task' | 'result' | 'silenceParked' | 'silenceRecoveryTurnId' | 'silenceRecoveryRequestOriginMax'
+  'label' | 'task' | 'result' | 'silenceParked' | 'silenceRecoveryTurnId' | 'silenceRecoveryRequestOriginMax' | 'lastRevivalCommandId'
 >;
 
 /**
@@ -3931,6 +3978,7 @@ type WorkerAssignment = Pick<
  */
 function beginRevival(agent: Agent, label?: string): WorkerAssignment {
   const previous = {
+    lastRevivalCommandId: agent.info.lastRevivalCommandId ?? null,
     label: agent.info.label,
     task: agent.info.task,
     result: agent.info.result,
@@ -4074,6 +4122,9 @@ export function noteWorkerRevived(
     logWarn(`multi-agent: refused a revival ack for ${id} naming conversation ${conversationId}`);
     return false;
   }
+  // The broker may still be waiting for liveness after persisting the ACK. A retry
+  // is a read of that exact receipt, not another offer or authority to rewrite it.
+  if (agent.info.lastRevivalCommandId) return agent.info.lastRevivalCommandId === commandId;
   const now = Date.now();
   agent.info.revivable = false;
   agent.info.finishedAt = null;

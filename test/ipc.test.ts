@@ -106,6 +106,57 @@ it('refuses IPC from another window or a subframe, and serves the main window ma
   }
 });
 
+it('project memory IPC is explicit, project-scoped, and refused to foreign frames', async () => {
+  const { initMemoryStore } = await import('../src/main/memory.js');
+  const a = '11111111-1111-4111-8111-111111111111';
+  const b = '22222222-2222-4222-8222-222222222222';
+  const missing = '33333333-3333-4333-8333-333333333333';
+  const original = await readDurable('projects');
+  initMemoryStore(dir);
+  await writeDurableNow('projects', [
+    { id: a, name: 'Alpha', path: dir, createdAt: 1 },
+    { id: b, name: 'Beta', path: dir, createdAt: 2 }
+  ]);
+  const mainFrame = { parent: null };
+  const webContents = { send: vi.fn(), mainFrame };
+  currentWindow = { setBackgroundColor: vi.fn(), setTitleBarOverlay: vi.fn(), isDestroyed: () => false, webContents } as any;
+  const invoke = handlers.get('projects:memory')!;
+  const call = (payload: object) => invoke({ sender: webContents, senderFrame: mainFrame }, payload) as Promise<any>;
+  try {
+    expect(await invoke({ sender: webContents, senderFrame: { parent: mainFrame } }, { action: 'remember', projectId: a, text: 'foreign fact' })).toMatchObject({ ok: false });
+    expect(await call({ action: 'recall', projectId: a, query: '' })).toMatchObject({ ok: true, data: [] });
+    const liveWindow = currentWindow;
+    currentWindow = null;
+    expect(await call({ action: 'remember', projectId: a, text: 'missing window fact' })).toMatchObject({ ok: false });
+    currentWindow = { ...liveWindow!, isDestroyed: () => true };
+    expect(await call({ action: 'remember', projectId: a, text: 'destroyed window fact' })).toMatchObject({ ok: false });
+    currentWindow = liveWindow;
+    expect(await call({ action: 'recall', projectId: a, query: '' })).toMatchObject({ ok: true, data: [] });
+    const saved = await call({ action: 'remember', projectId: a, text: 'Alpha only' });
+    expect(saved).toMatchObject({ ok: true, data: [{ text: 'Alpha only' }] });
+    const approval = { action: 'share', projectId: a, id: saved.data[0].id, previous: 'Alpha only', enabled: true };
+    expect(await invoke({ sender: webContents, senderFrame: { parent: mainFrame } }, approval)).toMatchObject({ ok: false });
+    expect(await call({ ...approval, projectId: b })).toMatchObject({ ok: false });
+    expect(await call({ ...approval, profile: 'spoofed' })).toMatchObject({ ok: false });
+    expect(await call(approval)).toMatchObject({ ok: true, data: [{ shared: true }] });
+    expect(await call({ action: 'edit', projectId: a, id: saved.data[0].id, previous: 'Alpha only', text: 'Alpha revised' }))
+      .toEqual({ ok: true, data: [{ ...saved.data[0], text: 'Alpha revised' }] });
+    expect(await call(approval)).toMatchObject({ ok: false });
+    await call({ action: 'edit', projectId: a, id: saved.data[0].id, previous: 'Alpha revised', text: 'Alpha only' });
+    expect(await call({ action: 'recall', projectId: b, query: '' })).toMatchObject({ ok: true, data: [] });
+    expect(await call({ action: 'recall', projectId: missing, query: '' })).toMatchObject({ ok: false });
+    expect(await call({ action: 'forget', projectId: b, id: saved.data[0].id })).toMatchObject({ ok: true, data: [] });
+    initMemoryStore(dir);
+    expect(await call({ action: 'recall', projectId: a, query: 'alpha' })).toMatchObject({ ok: true, data: saved.data });
+    expect(await call({ action: 'forget', projectId: a, id: saved.data[0].id })).toMatchObject({ ok: true, data: [] });
+    initMemoryStore(dir);
+    expect(await call({ action: 'recall', projectId: a, query: '' })).toMatchObject({ ok: true, data: [] });
+  } finally {
+    currentWindow = null;
+    await writeDurableNow('projects', original);
+  }
+});
+
 it('saves "Chats working at once" from Settings and refuses a value outside 0–10 (#1694)', async () => {
   const before = getConfig();
   try {

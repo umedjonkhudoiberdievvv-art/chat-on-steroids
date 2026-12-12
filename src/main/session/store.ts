@@ -43,7 +43,7 @@ import type {
 } from '../../shared/session.js';
 import type { WorkerAssignmentSummary } from '../../shared/session.js';
 import { APPROVAL_PROGRESS_PREFIX, APPROVAL_WAITING_TEXT } from '../../shared/approval-wait.js';
-import { continuationMarkerOf, DEFAULT_RECORDING_STORAGE_GIB, eventTokens, MAX_TOOL_RESULT_TOKENS, normalizedToolOutcome, RECORDING_STORAGE_LIMITS_GIB, storedTextTokens, workSequence, UNATTRIBUTED_SESSION_TITLE } from '../../shared/session.js';
+import { continuationMarkerOf, DEFAULT_RECORDING_STORAGE_GIB, eventTokens, MAX_TOOL_RESULT_TOKENS, normalizedToolOutcome, RECORDING_STORAGE_LIMITS_GIB, storedTextTokens, workSequence, isUnattributedSession } from '../../shared/session.js';
 import { applyTurnIdentity, authoredTimeOf, chronological, continuedRequestTurn, effectiveFinalTurnId, injectedUserMessage, positionOf, projectTimeline, residenceOf, settledPositionOf,
   recordedRequestTurn, responseTurnId, type Chronological, type TimelineTurns } from '../../shared/chronology.js';
 import { automaticTitle, firstTitleMessage, legacyContextTitle, legacyLabelPending, projectPageTitle, providerTitleIgnored, refreshUserTitle, userTitle } from './title.js';
@@ -83,7 +83,7 @@ const MAX_SCANNED_SESSIONS = 5_000;
 /** Keep the uncapped authoritative scan fast without opening thousands of files at once. */
 const ATTACHMENT_CATALOG_READ_CONCURRENCY = 64;
 /** Small shard reads are latency-bound on Windows; keep parallelism bounded to avoid I/O bursts. */
-const CANONICAL_SHARD_READ_CONCURRENCY = 8;
+const CANONICAL_SHARD_READ_CONCURRENCY = 32;
 
 let root = '';
 /**
@@ -2991,33 +2991,67 @@ export async function rewriteUnattributedToolCalls(
   assertSessionId(sessionId);
   const entry = await ensureOpen(sessionId);
   const rewrite = entry.queue.then(async () => {
-    if (entry.summary.conversationId !== null || entry.summary.title !== UNATTRIBUTED_SESSION_TITLE) {
-      throw new Error(`Session ${sessionId} is not an Unattributed activity bucket`);
+    if (!isUnattributedSession(entry.summary) || entry.summary.chatIds.length || entry.summary.workerAssignment ||
+        !Number.isSafeInteger(scannedThroughSeq) || scannedThroughSeq < 0 || scannedThroughSeq > entry.historySeq) {
+      throw new Error('Unattributed source ownership or cursor changed');
     }
 
-    // `calls` is the repairer's snapshot of rows that were still unattributed. New MCP calls can
-    // append to this same holding bucket while the repair is pre-copying assets/destinations. The
-    // session queue orders those appends before this rewrite, but blindly writing only the old
-    // snapshot would then erase them. Read the now-serialized journal and retain every tool call
-    // that appeared after the snapshot's high-water seq. Appends that arrive after this operation
-    // has been queued naturally run after the rewrite and receive fresh sequence numbers.
-    const concurrentCalls: Extract<SessionEvent, { kind: 'tool_call' }>[] = [];
-    try {
-      const raw = await fs.readFile(path.join(sessionDir(sessionId), 'events.jsonl'), 'utf8');
-      for (const line of raw.split('\n')) {
-        if (!line.trim()) continue;
-        try {
-          const event = JSON.parse(line) as SessionEvent;
-          if (event.kind === 'tool_call' && event.seq > scannedThroughSeq) concurrentCalls.push(event);
-        } catch {
-          // Legacy damaged rows were already excluded by the deterministic repair snapshot. The
-          // general reader reports those separately; do not make this narrowly-scoped migration
-          // fail after all destination copies succeeded because of an unrelated torn legacy line.
-        }
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    // This operation may run well after the recorder scanned the bucket. Check *both*
+    // storage forms under the writer queue. Keep processes in their canonical shards:
+    // flattening them into the journal duplicates the feed and loses completion updates.
+    type Tool = Extract<SessionEvent, { kind: 'tool_call' }>;
+    const keep = new Map(calls.map(event => [event.call.callId, event.call.requestId]));
+    const seen = new Set<string>();
+    const retain = (event: Tool): boolean => {
+      const { callId, requestId } = event.call;
+      if (!callId || seen.has(callId) || !Number.isSafeInteger(event.seq) || event.seq < 1) throw new Error('Invalid or ambiguous holding row');
+      seen.add(callId);
+      if (!keep.has(callId)) return event.seq > scannedThroughSeq;
+      if (keep.get(callId) !== requestId) throw new Error('Unattributed source identity changed');
+      keep.delete(callId);
+      return true;
+    };
+    const dir = sessionDir(sessionId);
+    const target = path.join(dir, 'events.jsonl');
+    const journal: Tool[] = [];
+    const movedShards: string[] = [];
+    const canonical = new Map<string, string>();
+    let reservedFirst = false;
+    for (const [key, event] of entry.messages) {
+      if (event.kind !== 'tool_call' || messageKey(event) !== key) throw new Error('Source has non-tool messages');
+      const name = createHash('sha256').update(key).digest('hex') + '.json';
+      canonical.set(name, key);
+      if (!retain(event)) movedShards.push(name);
+      else if (event.seq === 1) reservedFirst = true;
     }
+    // Never erase a legacy map or a shard the tolerant reader could not account for.
+    const legacy = await fs.readFile(path.join(dir, 'messages.json')).catch(error => {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      return null;
+    });
+    if (legacy && !/^\s*\{\s*\}\s*$/.test(legacy.toString('utf8'))) throw new Error('Unexpected legacy source messages');
+    const names = await fs.readdir(path.join(dir, 'messages')).catch(error => {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      return [];
+    });
+    if (names.length !== canonical.size || names.some(name => !canonical.has(name))) throw new Error('Source shard inventory changed');
+    const raw = new TextDecoder('utf-8', { fatal: true }).decode(await fs.readFile(target));
+    for (const line of raw.split('\n')) {
+      if (!line.trim()) continue;
+      let event: SessionEvent;
+      try { event = JSON.parse(line) as SessionEvent; }
+      catch { throw new Error('Invalid holding journal'); }
+      if (event?.kind === 'session_start' && event.conversationId === null) continue;
+      if (event?.kind !== 'tool_call' || !event.call || Buffer.byteLength(line) > MAX_LINE_BYTES) {
+        throw new Error('Source is not a tool-only journal');
+      }
+      const overlay = entry.messages.get(messageKey(event)!);
+      if (overlay) {
+        if (overlay.kind !== 'tool_call' || overlay.call.requestId !== event.call.requestId) throw new Error('Conflicting source identity');
+      } else if (retain(event)) journal.push(event);
+    }
+    if (keep.size) throw new Error('A retained source row is missing');
+    const retained = journal.length + canonical.size - movedShards.length;
 
     const start: SessionEvent = {
       seq: 1,
@@ -3027,11 +3061,10 @@ export async function rewriteUnattributedToolCalls(
       conversationId: null,
       title: entry.summary.title
     };
-    const retainedCalls = [...calls, ...concurrentCalls].sort((left, right) => left.seq - right.seq);
     // Only the recorder can prove this is not its writable bucket: a live call may hold
     // that bucket's id while preparing assets outside this queue. For inactive history,
     // the empty check and deletion share the same queue operation as concurrent-row capture.
-    if (deleteEmpty && retainedCalls.length === 0 && entry.queue === settled) {
+    if (deleteEmpty && retained === 0 && entry.queue === settled) {
       if (entry.metaTimer) clearTimeout(entry.metaTimer);
       await fs.rm(sessionDir(sessionId), { recursive: true, force: true });
       if (open.get(sessionId) === entry) open.delete(sessionId);
@@ -3039,12 +3072,29 @@ export async function rewriteUnattributedToolCalls(
       publishAttachmentRemoval(sessionId);
       return { retained: 0, deleted: true };
     }
-    const kept: SessionEvent[] = [start, ...retainedCalls.map((event, index) => ({ ...event, seq: index + 2 }))];
+    // Preserve canonical sequence numbers and reserve their slots. Older buckets
+    // without a session_start can already have a process or journal row at seq 1.
+    const kept: SessionEvent[] = canonical.size
+      ? [...journal]
+      : journal.map((event, index) => ({ ...event, seq: index + 2 }));
+    if (!kept.some(e => e.seq === 1) && !reservedFirst) kept.unshift(start);
 
-    const target = path.join(sessionDir(sessionId), 'events.jsonl');
-    const tmp = `${target}.repair-${process.pid}-${Date.now()}.tmp`;
-    await fs.writeFile(tmp, kept.map((event) => `${JSON.stringify(event)}\n`).join(''), 'utf8');
-    await fs.rename(tmp, target);
+    // A rewrite can keep the same high-water mark. Invalidate the cached
+    // summary *before* replacing bytes so restart cannot trust stale counts.
+    await writeSummary(entry.summary, -1);
+    const tmp = `${target}.repair-${process.pid}-${randomUUID()}.tmp`;
+    try {
+      await writeFileDurably(tmp, kept.map(event => `${JSON.stringify(event)}\n`).join(''));
+      await fs.rename(tmp, target);
+    } finally { await fs.rm(tmp, { force: true }).catch(() => undefined); }
+
+    let removalFailed = false;
+    for (const name of movedShards) {
+      try {
+        await fs.unlink(path.join(dir, 'messages', name));
+        entry.messages.delete(canonical.get(name)!);
+      } catch { removalFailed = true; break; }
+    }
 
     const staged: SessionSummary = {
       ...entry.summary,
@@ -3053,6 +3103,8 @@ export async function rewriteUnattributedToolCalls(
       requestTurns: {},
       userMessages: 0,
       toolCalls: 0,
+      provisionalToolCalls: 0,
+      providerSessionToolCalls: 0,
       lastToolCallAt: null,
       lastToolActivity: null,
       lastAssistantFinalAt: null,
@@ -3072,18 +3124,21 @@ export async function rewriteUnattributedToolCalls(
       lastTurnOutcome: null,
       agents: []
     };
-    for (const event of kept) applyToSummary(staged, event, 'in-place');
-    const rewrittenHistorySeq = kept.at(-1)?.seq ?? 0;
-    await writeSummary(staged, rewrittenHistorySeq);
-
+    const all = [...kept, ...entry.messages.values()].sort((a, b) => a.seq - b.seq);
+    for (const event of all) applyToSummary(staged, event, 'in-place');
+    const rewrittenHistorySeq = all.at(-1)?.seq ?? 0;
+    // Journal/shards have committed. Even a failed metadata publication must
+    // leave later appends on this projection, not the old snapshot.
     Object.assign(entry.summary, staged);
-    entry.nextSeq = kept.length + 1;
+    entry.nextSeq = rewrittenHistorySeq + 1;
     entry.historySeq = rewrittenHistorySeq;
     entry.tail = kept.slice(-MAX_EVENT_TAIL);
     entry.tailFrom = entry.tail[0]?.seq ?? entry.nextSeq;
     entry.activityHydrated = true;
-    entry.metaDirty = false;
-    return { retained: retainedCalls.length, deleted: false };
+    scheduleMeta(entry);
+    await writeMeta(entry);
+    if (removalFailed) throw new Error('Unattributed source shard could not be retired');
+    return { retained, deleted: false };
   });
   const settled = rewrite.then(
     () => undefined,

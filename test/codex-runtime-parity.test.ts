@@ -18,6 +18,7 @@ import {
 } from '../src/main/codex/unified-exec-constants.js';
 import {
   defaultUserShell,
+  getCommandShell,
   deriveExecArgs,
   getShell,
   getShellByModelProvidedPath,
@@ -139,8 +140,28 @@ describe('Codex unified exec runtime parity', () => {
 
     expect(getShellByModelProvidedPath(relative, root)).not.toBeNull();
     expect(getShellByModelProvidedPath(relative, root, true)).toBeNull();
-    const system = defaultUserShell();
-    expect(getShellByModelProvidedPath(system.shellPath, root, true)).toEqual(system);
+    const system = getCommandShell(undefined, root, true);
+    expect(system).not.toBeNull();
+    expect(getShellByModelProvidedPath(system!.shellPath, root, true)).toEqual(system);
+
+    // Only select paths. Neither the placeholder nor any real shell is launched.
+    try {
+      vi.stubEnv('PATH', root);
+      vi.stubEnv('SHELL', shellFile);
+      if (process.platform === 'win32') vi.stubEnv('PATHEXT', '.exe');
+      expect(getCommandShell(undefined, root, false)?.shellPath).toBe(shellFile);
+      expect(getCommandShell(relative, root, true)).toBeNull();
+      const selected = getCommandShell(undefined, root, true);
+      expect(selected).not.toBeNull();
+      expect(selected!.shellPath).not.toBe(shellFile);
+      expect(getShellByModelProvidedPath(selected!.shellPath, root, true)).toEqual(selected);
+      if (process.platform === 'win32') {
+        expect(selected!.shellPath).toBe(path.join(process.env['SystemRoot'] || 'C:\\Windows',
+          'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'));
+        vi.stubEnv('SystemRoot', root);
+        expect(getCommandShell(undefined, root, true)).toBeNull();
+      }
+    } finally { vi.unstubAllEnvs(); }
   });
 
   it.runIf(process.platform !== 'win32')('requires the POSIX executable bit for an explicit shell', async () => {

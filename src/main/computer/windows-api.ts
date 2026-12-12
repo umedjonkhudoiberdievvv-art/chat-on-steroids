@@ -1,7 +1,7 @@
 /** Windows Window2 interface over the existing native capture/input owner. */
 import { z } from 'zod';
 import { WINDOWS_COMPUTER_METHODS } from '../../shared/windows-computer.js';
-import { act, ComputerError, getWindowState, listDesktopApps, listWindows, type Action, type Screenshot, type UiActionName, type WindowInfo } from './index.js';
+import { act, ComputerError, getWindowState, listDesktopApps, listWindows, type Action, type ActionResult, type Screenshot, type UiActionName, type WindowInfo } from './index.js';
 
 const windowSchema = z.object({ app: z.string().min(1), id: z.number().int().positive(), title: z.string().optional() });
 const point = { x: z.number().finite(), y: z.number().finite() };
@@ -38,6 +38,12 @@ export interface WindowsComputerBackend {
   listDesktopApps: typeof listDesktopApps;
   listWindows: typeof listWindows;
 }
+export interface WindowsMutationEvidence {
+  effect: 'confirmed';
+  verified: true;
+  path: 'uia' | 'win32';
+  failover: NonNullable<ActionResult['semanticEvidence']>[number];
+}
 const labels: Record<UiActionName, string> = { invoke: 'Invoke', toggle: 'Toggle', select: 'Select', expand: 'Expand', collapse: 'Collapse', focus: 'Raise', scroll_up: 'Scroll Up', scroll_down: 'Scroll Down', scroll_left: 'Scroll Left', scroll_right: 'Scroll Right', scroll_into_view: 'Scroll Into View' };
 type Frame = Pick<Screenshot, 'frameId' | 'width' | 'height' | 'windowId'> & { app: string };
 type State = { app: string; frames: Map<string, Frame>; primary?: string; refs: Array<{ ref: string; actions: UiActionName[] }> };
@@ -70,6 +76,19 @@ export function createWindowsComputerApi(backend: WindowsComputerBackend = { act
     const found = publicWindow((await backend.getWindowState({ window: window.id, includeScreenshot: false, includeUi: false, includeRelated: false })).window);
     if (found.app !== window.app) throw new ComputerError('STALE_WINDOW: app identity changed; get the window again.');
   }
+  /**
+   * Window id -> app identity already proven by `current()`.
+   *
+   * The pre-input identity check is a full helper transaction (a target lookup), and it
+   * repeats for every single input even though the native owner check runs again anyway:
+   * `act` always carries targetApp/ownerApp and the helper's Assert-InputOwner compares
+   * them against the live window immediately before any input is injected. So the first
+   * input to a given (window, app) still pays the friendly STALE_WINDOW pre-check, and
+   * repeats skip the redundant round trip. A different app for the same id (a reused
+   * HWND) misses the memo and re-verifies; a changed identity that slips past the memo is
+   * still refused natively, just with WINDOW_APP_MISMATCH instead of STALE_WINDOW.
+   */
+  const verifiedIdentities = new Map<number, string>();
   function stateFor(window: WindowsWindow): State {
     const state = states.get(window.id)?.state;
     if (!state || state.app !== window.app) throw new ComputerError('STALE_WINDOW_STATE: call get_window_state before using indexes or coordinates.');
@@ -94,12 +113,28 @@ export function createWindowsComputerApi(backend: WindowsComputerBackend = { act
     return { x, y, opts };
   }
   async function mutate(window: WindowsWindow | undefined, action: Action, opts?: Parameters<typeof act>[1]) {
-    const expected = window ? states.get(window.id) : undefined;
-    if (window) await current(window);
-    if (window && states.get(window.id) !== expected) throw new ComputerError('STALE_WINDOW_STATE: observation changed before input.');
+    if (window && verifiedIdentities.get(window.id) !== window.app) {
+      // Only this first check can be overtaken by another observation, so only here is
+      // the before/after comparison of the state entry meaningful.
+      const expected = states.get(window.id);
+      await current(window);
+      verifiedIdentities.delete(window.id);
+      verifiedIdentities.set(window.id, window.app);
+      while (verifiedIdentities.size > 32) verifiedIdentities.delete(verifiedIdentities.keys().next().value!);
+      if (states.get(window.id) !== expected) throw new ComputerError('STALE_WINDOW_STATE: observation changed before input.');
+    }
     // A submitted input consumes observation authority even if the native operation fails.
     states.clear();
-    await backend.act([action], opts ?? (window ? { window: window.id, app: window.app } : {}));
+    try {
+      const result = await backend.act([action], opts ?? (window ? { window: window.id, app: window.app } : {}));
+      const evidence = result?.semanticEvidence?.find(item => item.index === 0 && item.verified === true && item.used === result.routes[0]);
+      if (result?.completedCount === 1 && evidence) return { effect: 'confirmed', verified: true, path: evidence.used, failover: evidence } satisfies WindowsMutationEvidence;
+    } catch (e) {
+      // Drop the cached identity proof on failure so a stale window/app mismatch
+      // cannot make subsequent calls skip the native owner re-check (A03).
+      if (window) verifiedIdentities.delete(window.id);
+      throw e;
+    }
   }
   return {
     target: 'windows' as const,
@@ -173,16 +208,16 @@ export function createWindowsComputerApi(backend: WindowsComputerBackend = { act
         accessibility
       };
     },
-    async click(input: unknown): Promise<void> {
+    async click(input: unknown): Promise<WindowsMutationEvidence | undefined> {
       const a = parse('click', input);
       const button = ({ l: 'left', r: 'right', m: 'middle' } as Record<string, string>)[a.mouse_button ?? 'left'] ?? a.mouse_button ?? 'left';
       if (a.element_index !== undefined) {
         if (a.x !== undefined || a.y !== undefined || a.screenshotId !== undefined) throw new ComputerError('Choose element_index or screenshot coordinates.');
-        await mutate(a.window, { type: 'click_ref', ref: element(a.window, a.element_index).ref, button, count: a.click_count ?? 1 });
+        return mutate(a.window, { type: 'click_ref', ref: element(a.window, a.element_index).ref, button, count: a.click_count ?? 1 });
       } else {
         if (a.x === undefined || a.y === undefined) throw new ComputerError('Coordinate click requires x and y.');
         const p = coordinate(a.window, a.screenshotId, a.x, a.y);
-        await mutate(a.window, { type: 'click', x: p.x, y: p.y, button, count: a.click_count ?? 1 }, p.opts);
+        return mutate(a.window, { type: 'click', x: p.x, y: p.y, button, count: a.click_count ?? 1 }, p.opts);
       }
     },
     async press_key(input: unknown): Promise<void> {
@@ -196,18 +231,18 @@ export function createWindowsComputerApi(backend: WindowsComputerBackend = { act
       const a = parse('scroll', input); const p = coordinate(a.window, a.screenshotId, a.x, a.y);
       await mutate(a.window, { type: 'scroll', x: p.x, y: p.y, scroll_x: Math.round(a.scrollX), scroll_y: Math.round(a.scrollY), scrollUnit: 'wheel' }, p.opts);
     },
-    async set_value(input: unknown): Promise<void> {
-      const a = parse('set_value', input); await mutate(a.window, { type: 'set_value', ref: element(a.window, a.element_index).ref, text: a.value });
+    async set_value(input: unknown): Promise<WindowsMutationEvidence | undefined> {
+      const a = parse('set_value', input); return mutate(a.window, { type: 'set_value', ref: element(a.window, a.element_index).ref, text: a.value });
     },
     async drag(input: unknown): Promise<void> {
       const a = parse('drag', input); const from = coordinate(a.window, a.screenshotId, a.from_x, a.from_y); const to = coordinate(a.window, a.screenshotId, a.to_x, a.to_y);
       await mutate(a.window, { type: 'drag', path: [{ x: from.x, y: from.y }, { x: to.x, y: to.y }] }, from.opts);
     },
-    async perform_secondary_action(input: unknown): Promise<void> {
+    async perform_secondary_action(input: unknown): Promise<WindowsMutationEvidence | undefined> {
       const a = parse('perform_secondary_action', input); const ref = element(a.window, a.element_index);
       const action = ref.actions.find(key => labels[key].toLowerCase() === a.action.trim().toLowerCase());
       if (!action) throw new ComputerError('ACTION_UNAVAILABLE: choose an action label from the latest element.');
-      await mutate(a.window, { type: 'ui_action', ref: ref.ref, action });
+      return mutate(a.window, { type: 'ui_action', ref: ref.ref, action });
     },
     async activate_window(input: unknown): Promise<void> {
       const a = parse('activate_window', input); await mutate(a.window, { type: 'focus', window: a.window.id });

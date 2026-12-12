@@ -6,7 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { HELPER_SCRIPT } from '../src/main/computer/helper.js';
 
 describe.runIf(process.platform === 'win32')('Windows focus attachment ownership', () => {
-  it('owns only successful attachments and verifies foreground after a single activation attempt', () => {
+  it('owns only successful attachments and verifies foreground within bounded activation retries', () => {
     // Compile the actual focus method with substituted native boundaries. This never
     // focuses a user window or synthesizes input, including the exception case.
     const method = HELPER_SCRIPT.slice(HELPER_SCRIPT.indexOf('public static bool Focus(long handle)'),
@@ -93,14 +93,14 @@ Check 'attach:1-2,attach:1-3,attach:2-3,activate,detach:2-3,detach:1-3,detach:1-
 [FocusProbe]::Reset()
 [FocusProbe]::ActivationAllowed=$false
 if (Try-Focus 3) { throw 'persistent wrong foreground was accepted' }
-Check 'attach:1-2,attach:1-3,attach:2-3,activate,detach:2-3,detach:1-3,detach:1-2,nudge,attach:1-2,attach:1-3,attach:2-3,activate,detach:2-3,detach:1-3,detach:1-2'
+Check 'attach:1-2,attach:1-3,attach:2-3,activate,detach:2-3,detach:1-3,detach:1-2,nudge,attach:1-2,attach:1-3,attach:2-3,activate,detach:2-3,detach:1-3,detach:1-2,nudge,attach:1-2,attach:1-3,attach:2-3,activate,detach:2-3,detach:1-3,detach:1-2'
 # The app's own window in front (the person just sent from it) refuses a Store app until the helper sent input.
 [FocusProbe]::Reset()
 [FocusProbe]::ActivationAllowed=$false
 [FocusProbe]::AllowedAfterNudge=$true
 $script:FocusNotes = New-Object 'System.Collections.Generic.List[string]'
 if (-not (Try-Focus 3)) { throw 'activation after the input nudge was not retried' }
-if ($script:FocusNotes.Count -ne 1 -or $script:FocusNotes[0] -notmatch 'after an input nudge') { throw "missing focus note: $($script:FocusNotes -join '|')" }
+if ($script:FocusNotes.Count -ne 1 -or $script:FocusNotes[0] -notmatch 'after 1 retry with an input nudge') { throw "missing focus note: $($script:FocusNotes -join '|')" }
 Check 'attach:1-2,attach:1-3,attach:2-3,activate,detach:2-3,detach:1-3,detach:1-2,nudge,attach:1-2,attach:1-3,attach:2-3,activate,detach:2-3,detach:1-3,detach:1-2'
 'focus ownership passed'
 `;

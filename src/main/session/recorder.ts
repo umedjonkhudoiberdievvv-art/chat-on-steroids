@@ -79,6 +79,8 @@ import {
 import {
   awaitRequestCorrelation,
   commitRequestCorrelations,
+  correlationBelongsToSession,
+  requestCorrelationKey,
   observeRequestCorrelations,
   onRequestCorrelation,
   requestCorrelation,
@@ -1044,6 +1046,7 @@ export function repairDeterministicAttribution(affected?: ReadonlySet<string>): 
 
 async function repairAttributionNow(affected?: ReadonlySet<string>): Promise<{ sessions: number; calls: number }> {
   if (!recordingEnabled()) return { sessions: 0, calls: 0 };
+  const affectedKeys = affected ? [...affected].map(requestCorrelationKey) : undefined;
   let repairedSessions = 0;
   let repairedCalls = 0;
   /** The rewritten source and every target session gained or lost transcript rows. */
@@ -1054,7 +1057,7 @@ async function repairAttributionNow(affected?: ReadonlySet<string>): Promise<{ s
     if ((summary.provisionalToolCalls ?? 0) > 0 || (summary.providerSessionToolCalls ?? 0) > 0) {
       const revision = `${summary.toolCalls}:${summary.updatedAt}:${summary.provisionalToolCalls ?? 0}:${summary.providerSessionToolCalls ?? 0}`;
       const scanned = provisionalScans.get(summary.id);
-      if (affected && scanned?.revision === revision && ![...affected].some(id => scanned.requestIds.has(id))) {
+      if (affectedKeys && scanned?.revision === revision && !affectedKeys.some(id => scanned.requestIds.has(id))) {
         logInfo(`request attribution: not rereading ${summary.id} for its provisional call(s): unchanged since the last pass and none of its request ids has new evidence`);
       } else {
       provisionalScans.delete(summary.id);
@@ -1067,10 +1070,10 @@ async function repairAttributionNow(affected?: ReadonlySet<string>): Promise<{ s
         if (event.kind !== 'tool_call' || event.call.attributionMethod !== 'generation' && !event.call.providerSessionAnchor || !event.call.requestId) continue;
         try {
           // Every id counts, proved or not: new evidence for any of them is a reason to look again.
-          unprovedIds.add(event.call.requestId);
+          unprovedIds.add(requestCorrelationKey(event.call.requestId));
           const proof = requestCorrelation(event.call.requestId);
           if (!proof) continue;
-          if (!await getSession(proof.sessionId)) { unproved = false; continue; }
+          if (!correlationBelongsToSession(proof, await getSession(proof.sessionId))) { unproved = false; continue; }
           if (event.call.providerSessionAnchor && proof.providerSessionAnchor === event.call.providerSessionAnchor &&
             proof.sessionId === summary.id && proof.conversationId === event.call.conversationId) continue;
           const same = proof.sessionId === summary.id;
@@ -1130,8 +1133,8 @@ async function repairAttributionNow(affected?: ReadonlySet<string>): Promise<{ s
     }
     if (!isUnattributedSession(summary)) continue;
     const cached = repairBuckets.get(summary.id);
-    if (affected && cached?.toolCalls === summary.toolCalls && cached.updatedAt === summary.updatedAt &&
-        ![...affected].some((id) => cached.requestIds.has(id))) continue;
+    if (affectedKeys && cached?.toolCalls === summary.toolCalls && cached.updatedAt === summary.updatedAt &&
+        !affectedKeys.some((id) => cached.requestIds.has(id))) continue;
     const events = await readEvents(summary.id);
     const scannedThroughSeq = events.reduce((highest, event) => Math.max(highest, event.seq), 0);
     const tools = events.filter(
@@ -1139,7 +1142,7 @@ async function repairAttributionNow(affected?: ReadonlySet<string>): Promise<{ s
     );
     const requestIds = new Set<string>();
     for (const event of tools) {
-      if (event.call.requestId) requestIds.add(event.call.requestId);
+      if (event.call.requestId) requestIds.add(requestCorrelationKey(event.call.requestId));
       if (requestIds.size > MAX_REPAIR_REQUEST_IDS) break;
     }
     repairBuckets.delete(summary.id);
@@ -1189,7 +1192,8 @@ async function repairAttributionNow(affected?: ReadonlySet<string>): Promise<{ s
     try {
       for (const [targetSessionId, group] of owned) {
         const target = await getSession(targetSessionId);
-        if (!target || targetSessionId === summary.id) {
+        if (!target || targetSessionId === summary.id || !group.every(({ conversationId }) =>
+          correlationBelongsToSession({ sessionId: targetSessionId, conversationId }, target))) {
           assetsComplete = false;
           break;
         }
@@ -1232,7 +1236,7 @@ async function repairAttributionNow(affected?: ReadonlySet<string>): Promise<{ s
         for (const { event, conversationId } of group) {
           if (existingCallIds.has(event.call.callId)) continue;
           const providerAnchor = event.call.requestId ? requestCorrelation(event.call.requestId)?.providerSessionAnchor : undefined;
-          await (providerAnchor ? recordProcessCall : appendEvent)(targetSessionId, {
+          await (event.call.process || providerAnchor ? recordProcessCall : appendEvent)(targetSessionId, {
             time: event.time,
             source: 'mcp',
             kind: 'tool_call',
@@ -1758,7 +1762,8 @@ async function fileToolCall(input: ToolCallInput, target: Target): Promise<ToolC
 
     const call: ToolCallRecord = {
       ...(input.nested === true ? { nested: true } : {}),
-      ...((target.attribution === 'request_id' || target.attribution === 'generation') && target.conversationId && evidence.processCompletion && evidence.processSessionId && input.tool === 'exec_command'
+      ...(((target.attribution === 'request_id' || target.attribution === 'generation') && target.conversationId ||
+        target.attribution === 'unattributed' && input.requestId) && evidence.processCompletion && evidence.processSessionId && input.tool === 'exec_command'
         ? { process: { sessionId: evidence.processSessionId } } : {}),
       ...callModel,
       callId: randomUUID(),
@@ -1815,18 +1820,26 @@ async function fileToolCall(input: ToolCallInput, target: Target): Promise<ToolC
           sessionId: proof?.sessionId ?? null, attribution: proof ? 'request_id' : 'unattributed', turnId: null });
       }
     } else await (call.process ? recordProcessCall : appendEvent)(sessionId, event);
+    // Exact proof can land while assets or the journal append are pending.
+    // Its first scan may have finished before this row was visible. Re-arm
+    // after commit without upgrading the call, its caller, or a retired epoch.
+    if (target.attribution === 'unattributed' && input.requestId && requestCorrelation(input.requestId)) {
+      scheduleAttributionRepair(input.requestId);
+    }
     if (call.process && evidence.processCompletion) {
       // Bind once to the recorded call, never look up a reusable numeric process id.
       // A process that exited during recorder admission resolves this same promise.
+      const movable = target.attribution === 'generation' || target.attribution === 'unattributed' || Boolean(call.providerSessionAnchor);
       void evidence.processCompletion.then(completion => {
         const complete = async () => {
           // Exact proof may have moved this UUID while the process was running. Update
           // both retained copies if source removal failed; terminal custody never changes.
-          const exact = target.attribution === 'generation' && input.requestId ? requestCorrelation(input.requestId)?.sessionId : undefined;
-          const sessions = new Set([sessionId, ...(exact ? [exact] : [])]);
+          const proof = movable && call.requestId ? requestCorrelation(call.requestId) : null;
+          const sessions = new Set([sessionId, ...(proof ? [proof.sessionId] : [])]);
           for (const id of sessions) {
             try {
-              if (!await getSession(id)) continue;
+              const owner = await getSession(id);
+              if (!owner || (id !== sessionId && (!proof || !correlationBelongsToSession(proof, owner)))) continue;
               await completeProcessCall(id, call.callId, completion);
               notifyChanged(id);
             } catch (err) {
@@ -1834,7 +1847,7 @@ async function fileToolCall(input: ToolCallInput, target: Target): Promise<ToolC
             }
           }
         };
-        const work = (target.attribution === 'generation' ? serializeAttributionMutation(complete) : complete())
+        const work = (movable ? serializeAttributionMutation(complete) : complete())
           .catch(() => logWarn('session recorder could not store process completion'));
         pendingRecordings.add(work);
         void work.then(() => pendingRecordings.delete(work));
