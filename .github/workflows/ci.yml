@@ -74,10 +74,11 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Fetch ripgrep and check Electron loads
-        run: |
-          npm run rg
-          node -e "require('electron')"
+      - name: Fetch ripgrep
+        run: npm run rg
+
+      - name: Check Electron loads
+        run: node -e "require('electron')"
 
       - name: Third-party notices and native sources of this OS
         # Each OS installs only its own optional native packages; their licences are checked where they exist.
