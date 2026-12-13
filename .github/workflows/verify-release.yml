@@ -14,11 +14,20 @@ on:
         description: Release tag to verify
         required: true
         type: string
+      profile:
+        description: Explicit fork release profile
+        type: string
+        default: all
   workflow_dispatch:
     inputs:
       tag:
         description: Release tag to verify, for example v2.1.21
         required: true
+      profile:
+        description: Explicit fork release profile (the default requires Mozilla-signed Firefox)
+        type: choice
+        options: [all, native-all, windows-x64]
+        default: all
 
 permissions:
   contents: read
@@ -58,3 +67,38 @@ jobs:
             if [ -s problems.md ]; then cat problems.md; else echo "- The files could not be downloaded or checked; see the run log."; fi
           } > issue.md
           gh issue create --repo "$GITHUB_REPOSITORY" --title "Release $TAG: published files failed verification" --body-file issue.md
+
+  # The fork has issues disabled. Never grant issue write permissions or publish from this job.
+  # For automatic release events the profile must be explicitly configured; absence means full.
+  fork-verify:
+    if: github.repository == 'umedjonkhudoiberdievvv-art/chat-on-steroids'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      PROFILE: ${{ inputs.profile || vars.COS_RELEASE_PROFILE || 'all' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Check explicit release selection
+        run: |
+          set -euo pipefail
+          case "$PROFILE" in
+            all|native-all) [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] ;;
+            windows-x64) [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-chat-sync\.[1-9][0-9]*)?$ ]] ;;
+            *) exit 1 ;;
+          esac
+      - run: npm ci --ignore-scripts --omit=dev --no-audit --no-fund
+      - name: Download published assets for this repository only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir assets
+      - name: Verify published files without issuing or publishing anything
+        run: node scripts/verify-release-assets.mjs assets "$TAG" --profile="$PROFILE"

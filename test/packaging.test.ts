@@ -1,5 +1,7 @@
 // @ts-expect-error The target planner is a plain Node script without type declarations.
 import { releaseTargets, verifyShards } from '../scripts/release-targets.mjs';
+// @ts-expect-error The release verifier is a plain Node script without type declarations.
+import { NATIVE_FILES } from '../scripts/verify-release-assets.mjs';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -358,6 +360,43 @@ describe('cross-platform packaging targets', () => {
     // The bug form requires versions, OS and the diagnostics report, and the intake check names
     // anything missing (#1527); the welcome asking again read as a second, different list (#1534, #1540).
     expect(String(firstInteraction?.with?.issue_message)).not.toMatch(/versions|steps that lead/i);
+  });
+
+  it('gates the native-all candidate on real Windows installs and a readback of the uploaded bytes', () => {
+    const jobs = yamlFile('.github/workflows/release.yml').jobs;
+    const steps = jobs.package.steps as Array<Record<string, any>>;
+    const install = steps.find(s => s.name === 'Smoke the installed Windows package');
+    expect(install?.if).toBe("matrix.platform == 'win32'");
+    expect(install?.run).toContain('RUNNER_ENVIRONMENT');
+    expect(install?.run).toContain('github-hosted');
+    expect(install?.run).toContain('Start-Process');
+    expect(install?.run).toContain('Get-FileHash');
+    expect(install?.run).toContain('smoke-packaged-runtime.mjs --platform win32');
+    expect(steps.indexOf(install!)).toBeLessThan(steps.findIndex(s => s.name === 'Upload package artifacts'));
+    const readback = jobs['verify-candidate'];
+    expect(readback.needs).toBe('assemble');
+    expect(readback.permissions).toEqual({ contents: 'read' });
+    expect(readback.if).toBe("inputs.platforms == 'all'");
+    const recipe = JSON.stringify(readback.steps);
+    expect(recipe).toContain('actions/download-artifact@');
+    expect(recipe).toContain('needs.assemble.outputs.checksums');
+    expect(recipe).toContain('--profile=native-all');
+    expect(recipe).not.toContain('gh release create');
+    expect(NATIVE_FILES).toHaveLength(12);
+    expect(releaseTargets('all').files).toEqual(NATIVE_FILES);
+  });
+
+  it('checks the fork release without write credentials or side effects on issues', () => {
+    const verify = yamlFile('.github/workflows/verify-release.yml');
+    const fork = verify.jobs['fork-verify'];
+    expect(fork.if).toBe("github.repository == 'umedjonkhudoiberdievvv-art/chat-on-steroids'");
+    expect(fork.permissions).toEqual({ contents: 'read' });
+    expect(verify.on.workflow_dispatch.inputs.profile.options).toEqual(['all', 'native-all', 'windows-x64']);
+    expect(verify.on.workflow_dispatch.inputs.profile.default).toBe('all');
+    const steps = JSON.stringify(fork.steps);
+    expect(steps).toContain('gh release download');
+    expect(steps).toContain('scripts/verify-release-assets.mjs');
+    expect(steps).not.toContain('gh issue');
   });
 
   it('assembles every platform artifact in the reusable release workflow', () => {

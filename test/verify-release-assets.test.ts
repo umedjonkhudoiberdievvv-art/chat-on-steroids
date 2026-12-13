@@ -188,3 +188,60 @@ it('rejects a second checksum for the same artifact', async () => {
   writeFileSync(file, sums+sums.split('\r\n')[0]+'\r\n');
   expect(await verifyReleaseAssets({ dir: folder, ...winProfile })).toContain('Duplicate checksum for Chat-On-Steroids-Setup-x64.exe.');
 });
+
+const nativeProfile = {profile: 'native-all', tag: 'v2.1.66'};
+
+function nativeRelease() {
+  dir = mkdtempSync(path.join(tmpdir(), 'cos-native-'));
+  const sums: string[] = [];
+  for (const name of RELEASE_FILES) {
+    if (name.endsWith('.xpi') || name === 'firefox-updates.json') continue;
+    let bytes: Uint8Array;
+    if (name.endsWith('.exe')) {
+      const pe = Buffer.alloc(80);
+      pe.write('MZ'); pe.writeUInt32LE(64, 60); pe.write('PE\0\0', 64); bytes = pe;
+    } else if (name.endsWith('.dmg')) {
+      const dmg = Buffer.alloc(1024); dmg.write('koly', 512); bytes = dmg;
+    } else if (name.endsWith('.AppImage')) {
+      const elf = Buffer.alloc(64);
+      elf.write('\x7fELF'); elf.writeUInt16LE(name.includes('arm64') ? 183 : 62, 18); bytes = elf;
+    } else if (name.endsWith('.deb')) {
+      bytes = strToU8('!<arch>\n');
+    } else if (name.endsWith('.tar.gz')) {
+      bytes = gzipSync(strToU8('native source fixture'));
+    } else if (name.endsWith('Extension.zip')) {
+      bytes = zipSync({'manifest.json': strToU8('{"version":"2.1.66"}'), 'build-stamp.txt': strToU8('7b3057119b13')});
+    } else {
+      bytes = zipSync({'Chat On Steroids.app/Contents/Info.plist': strToU8('fixture')});
+    }
+    writeFileSync(path.join(dir, name), bytes);
+    sums.push(createHash('sha256').update(bytes).digest('hex')+'  '+name);
+  }
+  writeFileSync(path.join(dir, 'SHA256SUMS.txt'), sums.join('\n')+'\n');
+  return dir;
+}
+
+it('accepts all six native targets plus Chromium and native sources only under an explicit native-all profile', async () => {
+  const folder = nativeRelease();
+  expect(await verifyReleaseAssets({ dir: folder, ...nativeProfile })).toEqual([]);
+  expect(await verifyReleaseAssets({ dir: folder, tag: nativeProfile.tag })).toContain('Chat-On-Steroids-Firefox.xpi is missing from the release.');
+  expect(await verifyReleaseAssets({ dir: folder, ...nativeProfile, tag: 'v2.1.66-chat-sync.1' })).not.toEqual([]);
+  writeFileSync(path.join(folder, 'Chat-On-Steroids-Firefox.xpi'), 'not a signed release');
+  expect(await verifyReleaseAssets({ dir: folder, ...nativeProfile })).toContain('Unexpected native release asset: Chat-On-Steroids-Firefox.xpi.');
+});
+
+it('does not silently accept omitted targets, wrong Linux architecture or a partial checksum list', async () => {
+  const folder = nativeRelease();
+  const arm = 'Chat-On-Steroids-Linux-arm64.AppImage';
+  const x64 = 'Chat-On-Steroids-Linux-x64.AppImage';
+  writeFileSync(path.join(folder, arm), readFileSync(path.join(folder, x64)));
+  rmSync(path.join(folder, 'Chat-On-Steroids-Setup-arm64.exe'));
+  const sums = path.join(folder, 'SHA256SUMS.txt');
+  writeFileSync(sums, readFileSync(sums, 'utf8').split('\n').filter(line => !line.endsWith('-macOS-x64.dmg')).join('\n'));
+  expect(await verifyReleaseAssets({ dir: folder, ...nativeProfile })).toEqual(expect.arrayContaining([
+    'Chat-On-Steroids-Setup-arm64.exe is missing from the release.',
+    'Chat-On-Steroids-macOS-x64.dmg is not listed in SHA256SUMS.txt.',
+    arm+' has the wrong ELF architecture.',
+    arm+' does not match its SHA256SUMS.txt checksum.'
+  ]));
+});

@@ -165,6 +165,35 @@ jobs:
       - name: Smoke packaged runtime natively
         run: node scripts/smoke-packaged-runtime.mjs --platform ${{ matrix.platform }} --arch ${{ matrix.arch }}
 
+      - name: Smoke the installed Windows package
+        if: matrix.platform == 'win32'
+        shell: pwsh
+        timeout-minutes: 6
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Never install on a developer's PC or on a persistent self-hosted runner.
+          if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Disposable GitHub runner required' }
+          $arch = $env:TARGET_ARCH
+          if ($arch -notin @('x64', 'arm64')) { throw 'Unsupported Windows target' }
+          $installer = (Resolve-Path -LiteralPath "release\Chat-On-Steroids-Setup-$arch.exe").Path
+          $unpacked = "release\win-$arch-unpacked"
+          if ($arch -eq 'x64' -and (Test-Path -LiteralPath 'release\win-unpacked')) { $unpacked = 'release\win-unpacked' }
+          $dest = Join-Path $env:RUNNER_TEMP ("cos-install-" + [guid]::NewGuid().ToString('N'))
+          if (Test-Path -LiteralPath $dest) { throw 'Destination already exists' }
+          # NSIS accepts /D only as the final, unquoted argument.
+          $setup = Start-Process -FilePath $installer -ArgumentList @('/S', "/D=$dest") -WindowStyle Hidden -PassThru
+          if (-not $setup.WaitForExit(180000)) { throw 'Windows installation timed out' }
+          if ($setup.ExitCode -ne 0) { throw "Windows installation failed: $($setup.ExitCode)" }
+          foreach ($file in @('Chat On Steroids.exe', 'resources\app.asar', 'resources\extension\build-stamp.txt')) {
+            $expected = (Get-FileHash -LiteralPath (Join-Path $unpacked $file) -Algorithm SHA256).Hash
+            $actual = (Get-FileHash -LiteralPath (Join-Path $dest $file) -Algorithm SHA256).Hash
+            if ($expected -ne $actual) { throw "Installed file differs: $file" }
+          }
+          node scripts/smoke-packaged-runtime.mjs --platform win32 --arch $arch --root "$dest"
+          if ($LASTEXITCODE -ne 0) { throw 'Installed runtime check failed' }
+
       - name: Audit packaged macOS bundle metadata and Mach-O payloads
         if: matrix.platform == 'darwin'
         run: node scripts/smoke-macos-bundle.mjs ${{ matrix.arch }}
@@ -381,6 +410,8 @@ jobs:
   assemble:
     name: Assemble release candidate
     needs: [plan, package, sources]
+    outputs:
+      checksums: ${{ steps.sums.outputs.sha256 }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
 
@@ -410,6 +441,7 @@ jobs:
           done
 
       - name: Create SHA-256 checksums
+        id: sums
         env:
           FILES: ${{ needs.plan.outputs.files }}
         run: |
@@ -419,6 +451,7 @@ jobs:
           for file in "${files[@]}"; do test -f "release/$file" || { echo "Missing release/$file" >&2; exit 1; }; done
           (cd release && sha256sum "${files[@]}" > SHA256SUMS.txt)
           cat release/SHA256SUMS.txt
+          echo "sha256=$(sha256sum release/SHA256SUMS.txt | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
       - name: Upload release candidate
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -431,3 +464,38 @@ jobs:
             release/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 30
+
+  # Read back the actual uploaded archive on a fresh VM before it can be promoted.
+  # The canary intentionally ships a smaller set; it has its own checksum gate.
+  verify-candidate:
+    name: Verify uploaded native candidate
+    if: inputs.platforms == 'all'
+    needs: assemble
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install release checker dependencies without Electron or install scripts
+        run: npm ci --ignore-scripts --omit=dev --no-audit --no-fund
+      - name: Download the assembled release candidate
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: chat-on-steroids-candidate-${{ github.run_id }}
+          path: candidate
+      - name: Check original manifest digest and every native artifact
+        env:
+          EXPECTED_SUMS: ${{ needs.assemble.outputs.checksums }}
+        run: |
+          set -euo pipefail
+          test -n "$EXPECTED_SUMS"
+          test "$(sha256sum candidate/SHA256SUMS.txt | cut -d' ' -f1)" = "$EXPECTED_SUMS"
+          version="$(node -p "require('./package.json').version")"
+          node scripts/verify-release-assets.mjs candidate "v$version" --profile=native-all
