@@ -109,7 +109,46 @@ try {
   // the override points (Resolve-UiElement, Assert-InputOwner,
   // Get-UiElementFingerprint) are the helper's own seams.
   it('fails closed on denials, insufficient fingerprints and owner changes before any alternative write', () => {
-    const script = HELPER_SCRIPT.slice(0, HELPER_SCRIPT.indexOf('while (($line = [Console]::In.ReadLine())'));
+    // Keep real child HWNDs, bounds, process/owner checks, ClickElement and ClickCore.
+    // A hosted runner need not have an interactive desktop. Model only the OS view
+    // of the pointer/foreground and record the actual packets instead of moving it.
+    let script = HELPER_SCRIPT.slice(0, HELPER_SCRIPT.indexOf('while (($line = [Console]::In.ReadLine())'));
+    const desktop: Record<string, string> = {
+      'IntPtr GetForegroundWindow()': 'return ProbeWindow;',
+      'bool IsWindowVisible(IntPtr h)': 'return h == ProbeWindow || h == ProbeButton;',
+      'bool GetGUIThreadInfo(uint thread, ref GUITHREADINFO info)': 'info.capture = IntPtr.Zero; return true;',
+      'bool GetCursorPos(out POINT p)': 'p = ProbeCursor; return true;',
+      // 65536 pixels maps each coordinate exactly to its SendInput value. No button swap.
+      'int GetSystemMetrics(int index)': 'return index == 78 || index == 79 ? 65536 : 0;',
+      'IntPtr WindowFromPoint(POINT p)': String.raw`
+        RECT r;
+        if (ProbeCovered || !GetWindowRect(ProbeButton, out r) ||
+            p.X != (r.Left + r.Right) / 2 || p.Y != (r.Top + r.Bottom) / 2) return IntPtr.Zero;
+        return ProbeButton;`,
+      'uint SendInput(uint n, INPUT[] inputs, int size)': String.raw`
+        foreach (INPUT i in inputs) {
+          if (i.type != INPUT_MOUSE) throw new Exception("unexpected keyboard packet");
+          if ((i.u.mi.dwFlags & MOUSEEVENTF_MOVE) != 0) {
+            ProbeMoves++; ProbeCursor = new POINT { X = i.u.mi.dx, Y = i.u.mi.dy };
+          } else ProbeButtons.Add(i.u.mi.dwFlags);
+        }
+        return n;`
+    };
+    for (const [signature, body] of Object.entries(desktop)) {
+      const decl = `static extern ${signature};`;
+      const match = script.indexOf(decl);
+      expect(match, signature).toBeGreaterThan(0);
+      const start = script.lastIndexOf('[DllImport("user32.dll"', match);
+      expect(script.slice(start, match).trim()).toMatch(/^\[DllImport\([^\n]+\)\]$/);
+      script = script.slice(0, start) + `static ${signature} { ${body} }` + script.slice(match + decl.length);
+    }
+    script = script.replace('public static class Clf {', `public static class Clf {
+      public static IntPtr ProbeWindow, ProbeButton;
+      public static bool ProbeCovered;
+      public static int ProbeMoves;
+      public static List<uint> ProbeButtons = new List<uint>();
+      static POINT ProbeCursor;`);
+    expect(script).not.toContain('extern uint SendInput(');
     const probe = String.raw`
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -TypeDefinition @'
@@ -135,9 +174,10 @@ public static class FailoverProbe {
 '@
 $form = New-Object System.Windows.Forms.Form
 $form.Width = 400; $form.Height = 300
-$form.Show(); [System.Windows.Forms.Application]::DoEvents()
+$form.StartPosition = 'Manual'; $form.Location = [Drawing.Point]::new(50,50)
 try {
   $checkbox = [FailoverProbe]::Checkbox($form.Handle)
+  [Clf]::ProbeWindow = $form.Handle; [Clf]::ProbeButton = $checkbox
   $edit = [FailoverProbe]::Edit($form.Handle)
   $readonlyEdit = [FailoverProbe]::ReadonlyEdit($form.Handle)
   $script:OwnerCalls = 0
@@ -149,7 +189,6 @@ try {
     $script:OwnerCalls += 1
     if ($script:OwnerThrowAt -ge 0 -and $script:OwnerCalls -ge $script:OwnerThrowAt) { throw 'WINDOW_APP_MISMATCH: input target no longer belongs to the observed application' }
   }
-  function Assert-Focused([int64]$id) { }
   function Resolve-UiElement([int64]$id, [int]$snapshotId, [string]$runtimeKey) { return $script:fakeSafetyElement }
   function Get-UiElementFingerprint($element) {
     $script:FpCalls += 1
@@ -245,8 +284,14 @@ try {
   $rectText = [FailoverProbe]::RectOf($checkbox)
   $script:fakeSafetyElement = New-SafetyFakeElement $checkbox $rectText 'none'
   Reset-SafetyState
-  $rightResult = Handle-Request @{ op = 'act'; actions = @(@{ type = 'click_ui'; window = $window; snapshotId = 1; runtimeKey = 'k'; button = 'right'; count = 1 }) }
+  $rightRequest = @{ op = 'act'; actions = @(@{ type = 'click_ui'; window = $window; snapshotId = 1; runtimeKey = 'k'; button = 'right'; count = 1 }) }
+  [Clf]::ProbeCovered = $true
+  $covered = Handle-Request $rightRequest
+  if ($covered.ok -ne $false -or $covered.error_code -ne 'FOCUS_FAILED' -or [Clf]::ProbeMoves -ne 0 -or [Clf]::ProbeButtons.Count -ne 0) { throw 'covered target must refuse before motion or buttons' }
+  [Clf]::ProbeCovered = $false
+  $rightResult = Handle-Request $rightRequest
   if ($rightResult.ok -ne $true -or $rightResult.routes[0] -ne 'sendinput') { throw ('right click must stay on SendInput: ' + ($rightResult | ConvertTo-Json -Depth 6 -Compress)) }
+  if ([Clf]::ProbeMoves -ne 1 -or ([Clf]::ProbeButtons -join ',') -ne '8,16') { throw 'expected exactly one move and one right-down/right-up pair' }
   if ([FailoverProbe]::CheckState($checkbox) -ne 0) { throw 'right click was degraded to a BM_CLICK activation' }
   Write-Output 'WINDOWS_FAILOVER_SAFETY_PROBE_OK'
 } finally {
