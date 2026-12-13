@@ -412,6 +412,51 @@ public static class Clf {
     return i;
   }
 
+  static IntPtr FocusedNotepadControl(IntPtr window, uint pid) {
+    GUITHREADINFO gui = new GUITHREADINFO();
+    gui.cbSize = (uint)Marshal.SizeOf(typeof(GUITHREADINFO));
+    if (!GetGUIThreadInfo(0, ref gui) || gui.active != window || gui.focus == IntPtr.Zero ||
+        (gui.flags & 0x1e) != 0 || gui.menuOwner != IntPtr.Zero || gui.capture != IntPtr.Zero ||
+        !IsWindowEnabled(window) || !IsWindowVisible(window) || IsIconic(window) ||
+        !IsWindowVisible(gui.focus) || !IsVerifiedControl(gui.focus.ToInt64(), window.ToInt64(), (int)pid) ||
+        GetForegroundWindow() != window)
+      throw new InvalidOperationException("FOCUS_FAILED: Notepad no longer has a focused child in the requested window");
+    return gui.focus;
+  }
+
+  // Modern Notepad can repeat the last character in a burst of Unicode VK_PACKETs.
+  // Only its foreground document has this route. Other controls retain keyboard input.
+  public static string TypeTargeted(long target, string app, string text) {
+    if (target > 0 && app == "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App" && text.Length != 0) {
+      if (text.IndexOf('\r') >= 0 || text.IndexOf('\n') >= 0)
+        throw new InvalidOperationException("MULTILINE_REQUIRES_PASTE: literal multiline text requires the clipboard paste action");
+      if (text.IndexOf('\0') >= 0)
+        throw new InvalidOperationException("BAD_ACTION: literal text cannot contain NUL");
+      IntPtr window = new IntPtr(target);
+      uint pid;
+      if (GetWindowThreadProcessId(window, out pid) == 0 || pid == 0 || pid == OwnPid)
+        throw new InvalidOperationException("WINDOW_APP_MISMATCH: Notepad window identity is unavailable");
+      IntPtr h = FocusedNotepadControl(window, pid);
+      string cls = NativeClass(h);
+      bool document = cls.Equals("RichEditD2DPT", StringComparison.OrdinalIgnoreCase);
+      if (document && IsReadOnlyTextControl(h.ToInt64()))
+        throw new InvalidOperationException("UI_VALUE_READONLY: Notepad document is not a writable non-password edit");
+      if (cls.Length == 0 || NativeClass(h) != cls || FocusedNotepadControl(window, pid) != h)
+        throw new InvalidOperationException("FOCUS_FAILED: Notepad focus changed before typing");
+      if (document) {
+        // EM_REPLACESEL is a system message (< WM_USER), marshalled by Windows.
+        // Insert at the caret/selection with undo enabled. No clipboard, full-document
+        // replacement, or retry: a timeout may follow an already applied edit.
+        IntPtr ignored;
+        if (SendMessageTimeoutW(h, 0x00C2, (IntPtr)1, text, BoundedMessageFlags, BoundedMessageMs, out ignored) == IntPtr.Zero)
+          throw new InvalidOperationException("POSTCONDITION_FAILED: Notepad insertion was attempted; observe before any retry");
+        return "win32"; // Delivery is not proof of resulting text.
+      }
+    }
+    Type(text);
+    return "sendinput";
+  }
+
   /**
    * Types literal text, layout-independently.
    *
@@ -1738,6 +1783,9 @@ function Handle-Request($request) {
         if ($action.type -eq 'type' -and [string]$action.text -match '[\r\n]') {
           throw 'MULTILINE_REQUIRES_PASTE: literal multiline text requires the clipboard paste action'
         }
+        if ($action.type -eq 'type' -and ([string]$action.text).IndexOf([char]0) -ge 0) {
+          throw 'BAD_ACTION: literal text cannot contain NUL'
+        }
         if ($action.type -eq 'ui_action' -and [string]$action.action -notin $script:UiActionNames) {
           throw "BAD_ACTION: unsupported UI element action $($action.action)"
         }
@@ -1789,7 +1837,10 @@ function Handle-Request($request) {
             'double_click' { [Clf]::Click([int]$a.x, [int]$a.y, $a.button, 2); $routes += 'sendinput' }
             'scroll'       { [Clf]::Scroll([int]$a.x, [int]$a.y, [int]$a.scroll_x, [int]$a.scroll_y, [bool]$a.rawWheel); $routes += 'sendinput' }
             'drag'         { $duration = if ($null -ne $a.durationMs) { [int]$a.durationMs } else { 350 }; [Clf]::Drag([int[]]$a.xs, [int[]]$a.ys, $a.button, $duration); $routes += 'sendinput' }
-            'type'         { [Clf]::Type([string]$a.text); $routes += 'sendinput' }
+            'type'         {
+              try { $routes += [Clf]::TypeTargeted([int64]$request.targetWindow, [string]$request.targetApp, [string]$a.text) }
+              catch { throw $_.Exception.GetBaseException().Message }
+            }
             'keypress'     { [Clf]::Press([int[]]$a.resolvedKeys); $routes += 'sendinput' }
             'focus'        { Assert-Focused ([int64]$a.window); Assert-InputOwner ([int64]$a.window) $request.ownerWindow $request.targetApp $request.ownerApp; $routes += 'focus' }
             default        { throw "BAD_ACTION: Unknown action: $($a.type)" }

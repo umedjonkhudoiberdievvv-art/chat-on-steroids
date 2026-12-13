@@ -6,12 +6,12 @@ import { describe, expect, it } from 'vitest';
 import { HELPER_SCRIPT } from '../src/main/computer/helper.js';
 
 describe.runIf(process.platform === 'win32')('compiled Windows input failure recovery', () => {
-  it('releases partial input, distinguishes extended keys, and rechecks each coordinate action', () => {
+  it('releases partial input, routes Notepad edits once, and rechecks each coordinate action', () => {
     // Compile the real embedded C# and execute the real PowerShell dispatcher, replacing
     // only OS input/system-metric entry points. No input reaches any user window.
     const nativeSend = /\[DllImport\("user32.dll", SetLastError = true\)\]\s*static extern uint SendInput\(uint n, INPUT\[\] inputs, int size\);/;
     expect(HELPER_SCRIPT).toMatch(nativeSend);
-    const script = HELPER_SCRIPT.slice(0, HELPER_SCRIPT.indexOf('while (($line = [Console]::In.ReadLine())'))
+    let script = HELPER_SCRIPT.slice(0, HELPER_SCRIPT.indexOf('while (($line = [Console]::In.ReadLine())'))
       .replace(nativeSend, `
   public static List<string> TestEvents = new List<string>();
   public static List<string> TestMoves = new List<string>();
@@ -27,6 +27,39 @@ describe.runIf(process.platform === 'win32')('compiled Windows input failure rec
   }`)
       .replace('[DllImport("user32.dll")] static extern int GetSystemMetrics(int index);',
         'static int GetSystemMetrics(int index) { return index == 78 || index == 79 ? 1000 : 0; }');
+    // An isolated foreground Notepad fixture. Exercise the real dispatcher and
+    // control gates, including the absence of a second route after a timeout.
+    const stubs: Record<string, string> = {
+      'bool IsWindowVisible(IntPtr h)': 'return Mode != "hidden";',
+      'bool IsIconic(IntPtr h)': 'return false;',
+      'bool IsWindow(IntPtr h)': 'return h == (IntPtr)42 || h == (IntPtr)43 || h == (IntPtr)44;',
+      'bool IsWindowEnabled(IntPtr h)': 'return Mode != "disabled";',
+      'IntPtr GetForegroundWindow()': 'return (IntPtr)(Mode == "background" ? 99 : 42);',
+      'IntPtr GetAncestor(IntPtr window, uint flags)': 'return Mode == "reparented" ? (IntPtr)99 : (IntPtr)42;',
+      'uint GetWindowThreadProcessId(IntPtr h, out uint pid)': 'pid = h == (IntPtr)43 && Mode == "foreign" ? 5u : 7u; return 10;',
+      'int GetClassNameW(IntPtr window, StringBuilder value, int count)': 'return value.Append(Mode == "other-control" || (Mode == "reclassified" && ++Checks > 2) ? "Edit" : "RichEditD2DPT").Length;',
+      'int GetWindowLong(IntPtr h, int index)': 'return Mode == "unknown" ? 0 : 0x40000000 | (Mode == "readonly" ? 0x800 : Mode == "password" ? 0x20 : 0);',
+      'bool GetGUIThreadInfo(uint thread, ref GUITHREADINFO info)': String.raw`
+        info.active = (IntPtr)42;
+        info.focus = (IntPtr)(Mode == "changed" && ++Checks > 1 ? 44 : 43);
+        info.flags = Mode == "menu" ? 4u : 0u;
+        return Mode != "unavailable";`,
+      'IntPtr SendMessageTimeoutW(IntPtr h, uint msg, IntPtr w, string l, uint flags, uint timeout, out IntPtr result)': String.raw`
+        if (h != (IntPtr)43 || msg != 0xC2 || w != (IntPtr)1 || timeout != 500 || flags != 0x23) throw new Exception("unsafe edit");
+        Writes++; Inserted = l; result = IntPtr.Zero;
+        return Mode == "timeout" ? IntPtr.Zero : (IntPtr)1;`
+    };
+    for (const [signature, body] of Object.entries(stubs)) {
+      const decl = `static extern ${signature};`;
+      const match = script.indexOf(decl);
+      const start = script.lastIndexOf('[DllImport("user32.dll"', match);
+      expect(start, signature).toBeGreaterThan(0);
+      expect(script.slice(start, match).trim()).toMatch(/^\[DllImport\([^\n]+\)\]$/);
+      script = script.slice(0, start) + `static ${signature} { ${body} }` + script.slice(match + decl.length);
+    }
+    script = script.replace('public static class Clf {', `public static class Clf {
+      public static int Writes, Checks;
+      public static string Mode, Inserted;`);
     const assertions = String.raw`
 [Clf]::TestReset(3)
 try { [Clf]::Drag([int[]]@(1,2), [int[]]@(1,2), 'left'); throw 'drag unexpectedly succeeded' } catch {
@@ -93,7 +126,31 @@ try { $null = Handle-Request $request; throw 'invalid key unexpectedly accepted'
 if ([Clf]::TestCalls -ne 0) { throw 'invalid key applied earlier actions' }
 $aliases = [CosWindowsKeys]::ResolveForLayout([string[]]@('Control_L','Control_R','Prior','KP_5'), [IntPtr]::Zero, [Func[char,IntPtr,int16]]{ param($char, $layout) return 0 })
 if (($aliases -join ',') -ne '162,65699,65569,101') { throw ('keysym normalization failed: ' + ($aliases -join ',')) }
-function Get-WindowRow([int64]$id) { return @{ id = $id; title = 'Owned fixture' } }
+function Get-WindowRow([int64]$id) { return @{ id = $id; title = 'Owned fixture'; app = $script:app } }
+$script:app = 'Microsoft.WindowsNotepad_8wekyb3d8bbwe!App'
+$literal = 'CoS native Unicode typing smoke check OK' + [char]0x0416 + [char]::ConvertFromUtf32(0x1f680)
+$request = @{ op = 'act'; targetWindow = 42; targetApp = $script:app; actions = @(@{type = 'type'; text = $literal}) }
+foreach ($mode in 'normal','timeout','changed','foreign','hidden','background','reparented','disabled','menu','unavailable','readonly','password','unknown','mismatch','other-control','other-app','empty','own','reclassified') {
+  [Clf]::TestReset(0); [Clf]::Mode = $mode; [Clf]::Checks = 0; [Clf]::Writes = 0; [Clf]::Inserted = ''
+  [Clf]::OwnPid = if ($mode -eq 'own') { 7 } else { 0 }
+  $script:app = if ($mode -eq 'other-app') { 'other' } else { 'Microsoft.WindowsNotepad_8wekyb3d8bbwe!App' }
+  $request.targetApp = if ($mode -eq 'mismatch') { 'stale' } else { $script:app }
+  $request.actions[0].text = if ($mode -eq 'empty') { '' } else { $literal }
+  $r = Handle-Request $request
+  $success = $mode -in @('normal','other-control','other-app','empty')
+  $writes = [int]($mode -in @('normal','timeout'))
+  $keys = [int]($mode -in @('other-control','other-app'))
+  if ($r.ok -ne $success -or [Clf]::Writes -ne $writes -or [Clf]::TestCalls -ne $keys) { throw "bad Notepad dispatch: $mode $($r.message)" }
+  if ($writes -and ![String]::Equals([Clf]::Inserted,$literal,[StringComparison]::Ordinal)) { throw 'Unicode payload changed' }
+  if ($mode -eq 'normal' -and (($r.routes -join ',') -ne 'win32' -or $r.failovers[0].verified)) { throw 'wrong route or invented verification' }
+  if ($mode -eq 'timeout' -and $r.error_code -ne 'POSTCONDITION_FAILED') { throw 'uncertain dispatch not reported' }
+}
+[Clf]::Mode = 'normal'
+$request.actions += @{type='type'; text=('first'+[char]0+'last')}
+try { $null = Handle-Request $request; throw 'NUL unexpectedly accepted' } catch {
+  if ($_.Exception.Message -notmatch 'BAD_ACTION: literal text cannot contain NUL') { throw }
+}
+if ([Clf]::Writes -or [Clf]::TestCalls) { throw 'invalid literal partially applied earlier actions' }
 function Capture-Target($request, $forcedWindow) { return @{ width = 10; height = 10; captureMode = 'window' } }
 function Find-UiElements($request) { throw 'UIA_FAILED: fixture provider unavailable' }
 $request = '{"op":"snapshot","id":42,"includeScreenshot":true,"includeUi":true}' | ConvertFrom-Json
