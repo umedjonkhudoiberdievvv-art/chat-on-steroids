@@ -3351,9 +3351,14 @@ it.runIf(process.platform !== 'win32')('never leaves the new text of a private f
   vi.mocked(dialog.showSaveDialog).mockResolvedValueOnce({ canceled: false, filePath: target } as never);
   const writeFile = fs.writeFile.bind(fs);
   let modeWhileWriting: number | undefined;
-  const write = vi.spyOn(fs, 'writeFile').mockImplementationOnce(async (file, data, options) => {
+  const write = vi.spyOn(fs, 'writeFile').mockImplementation(async (file, data, options) => {
+    if (data === 'TOKEN=new\n') {
+      // The durable writer passes an open FileHandle, not the path of the staged file.
+      // Observe its permissions before bytes are written and ignore unrelated background saves.
+      const stat = typeof file === 'object' && 'stat' in file ? await file.stat() : await fs.stat(file);
+      modeWhileWriting = stat.mode & 0o777;
+    }
     await writeFile(file, data, options);
-    modeWhileWriting = (await fs.stat(String(file))).mode & 0o777;
   });
   try {
     expect(await handlers.get('code:save')!(null, { text: 'TOKEN=new\n', name: 'snippet.env' })).toMatchObject({ ok: true });
