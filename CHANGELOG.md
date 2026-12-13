@@ -15,6 +15,9 @@ the app refuses the extension and asks you to reload the matching copy.
 - Reuse plugin cards and tool lists during search and refresh. Read skill metadata in bounded batches and recheck the selected skill when it runs.
 - Mask recognized personal details and secrets in the GitHub issue link and any overflow text copied to the clipboard. Opening the form still sends the prefilled fields to GitHub.
 - Check Windows x64 release files separately from the full platform set and verify the identity of Firefox update offers.
+- Keep retired Goal replies retired after a failed write. Treat the old Chat Sync release as manual-only and retire installers when a release is withdrawn.
+- Search catalogs by slash skill ID or available tool name, and keep open plugin details current.
+- Pin tunnel-client 0.0.23 and add installer verification and a strict native release artifact check.
 - See the [release notes, upgrade steps and verification limits](docs/release-notes/v2.1.66.md).
 
 ## [2.1.65] — 2026-12-12
