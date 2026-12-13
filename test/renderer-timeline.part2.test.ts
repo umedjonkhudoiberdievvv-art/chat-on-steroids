@@ -2038,4 +2038,6 @@ it('heads the chats list and each project list by date, with pinned chats above 
   (row('yesterday').querySelector('[data-row-menu]') as HTMLButtonElement).click();
   menuItem(w, 'pin').click(); await settle();
   expect(order()).toEqual(['yesterday', '# Today', 'today-a', 'today-b', `# ${year}`, 'old']);
+  // Pinning rebuilds this row; its keyboard action must complete after the reorder.
+  expect(w.document.activeElement === row('yesterday').querySelector('[data-row-menu]')).toBe(true);
 });

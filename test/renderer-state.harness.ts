@@ -81,6 +81,7 @@ export async function mountChat(
   Object.assign(globalThis, { Event: w.Event });
   Object.assign(globalThis, {
     window: w,
+    CSS: w.CSS,
     document: w.document,
     HTMLElement: w.HTMLElement,
     Element: w.Element,

@@ -1103,6 +1103,7 @@ it('limits a chosen project\'s inbox to its tree page across cards and settled l
   await settle();
   // Five pinned chats lead the list, so the blocked one comes after a whole page of them.
   for (const id of ['p0', 'p1', 'p2', 'p3', 'p4']) rowMenuItem(row(id)!, 'pin')!.click();
+  expect(doc.activeElement === row('p4')!.querySelector('[data-row-menu]')).toBe(true);
   expect(inboxCardIds(doc).slice(0, 6)).toEqual(['p0', 'p1', 'p2', 'p3', 'p4', 'needs']);
   doc.querySelector<HTMLButtonElement>('#chatList [data-inbox-control="picker"]')!.click();
   [...doc.querySelectorAll<HTMLButtonElement>('.inbox-project-picker [role="option"]')].find(option => option.textContent === 'Alpha')!.click();

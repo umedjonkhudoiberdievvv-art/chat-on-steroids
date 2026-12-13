@@ -179,6 +179,7 @@ export async function boot(events: SessionEvent[], selectExisting = true, paused
   w.HTMLDialogElement.prototype.close = function () { this.open = false; };
   Object.assign(globalThis, {
     window: w,
+    CSS: w.CSS,
     Event: w.Event,
     document: w.document,
     HTMLElement: w.HTMLElement,
