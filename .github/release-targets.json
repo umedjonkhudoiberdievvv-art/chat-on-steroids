@@ -40,7 +40,7 @@
     "name": "macOS arm64",
     "platform": "darwin",
     "arch": "arm64",
-    "runner": "macos-15",
+    "runner": "macos-26",
     "script": "dist:mac:arm64",
     "artifact": "package-macos-arm64",
     "files": [
