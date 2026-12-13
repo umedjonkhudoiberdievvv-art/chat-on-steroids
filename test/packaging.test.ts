@@ -422,7 +422,7 @@ describe('cross-platform packaging targets', () => {
         files: 'release/Chat-On-Steroids-macOS-x64.dmg\nrelease/Chat-On-Steroids-macOS-x64.zip'
       },
       {
-        name: 'macOS arm64', platform: 'darwin', arch: 'arm64', runner: 'macos-15',
+        name: 'macOS arm64', platform: 'darwin', arch: 'arm64', runner: 'macos-26',
         script: 'dist:mac:arm64', artifact: 'package-macos-arm64',
         files: 'release/Chat-On-Steroids-macOS-arm64.dmg\nrelease/Chat-On-Steroids-macOS-arm64.zip'
       },
