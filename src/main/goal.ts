@@ -668,6 +668,27 @@ export function pendingGoalReplies(
   return owed.sort((a, b) => b.acceptedAt - a.acceptedAt);
 }
 
+/** A pickup owns just these three fields. A concurrent ACK, retirement, or newer
+ * shared budget must survive both the failed write and its background retry. */
+async function persistGoalPickupNow(reply: GoalReplyObligation, previous: GoalReplyObligation): Promise<boolean> {
+  const { pickupAttempts, pickupNextAt, pickupStoppedAt } = reply;
+  const current = () => goalReplies.get(reply.conversationId) === reply &&
+    reply.pickupAttempts === pickupAttempts && reply.pickupNextAt === pickupNextAt && reply.pickupStoppedAt === pickupStoppedAt;
+  try {
+    await writeDurableNow(GOAL_REPLIES_STATE, snapshotGoalReplies());
+  } catch (error) {
+    if (current()) {
+      for (const key of ['pickupAttempts', 'pickupNextAt', 'pickupStoppedAt'] as const) {
+        if (previous[key] === undefined) delete reply[key];
+        else reply[key] = previous[key];
+      }
+    }
+    persistGoalRepliesSoon();
+    throw error;
+  }
+  return current() && reply.acceptedAt === previous.acceptedAt;
+}
+
 /** Durably reserves one reload for this exact Goal reply before the browser can act. */
 /** `expected`: as for queued inputs, a count another pass moved past means this pass reserves nothing. */
 export async function recordGoalPickupAttemptNow(conversationId: string, replyId: string, at: number, nextAt?: number, expected?: number): Promise<{
@@ -683,13 +704,8 @@ export async function recordGoalPickupAttemptNow(conversationId: string, replyId
   if (reply.pickupAttempts >= BROWSER_PICKUP_MAX_ATTEMPTS) reply.pickupStoppedAt ??= at;
   if (nextAt !== undefined) reply.pickupNextAt = nextAt;
   else delete reply.pickupNextAt;
-  try {
-    await writeDurableNow(GOAL_REPLIES_STATE, snapshotGoalReplies());
-  } catch (error) {
-    if (goalReplies.get(conversationId) === reply) goalReplies.set(conversationId, previous);
-    persistGoalRepliesSoon();
-    throw error;
-  }
+  if (!await persistGoalPickupNow(reply, previous) || reply.state !== 'pending' ||
+      Date.now() - reply.acceptedAt >= GOAL_REPLY_TTL_MS) return null;
   return { attempts: reply.pickupAttempts, ...(reply.pickupNextAt ? { nextAt: reply.pickupNextAt } : {}),
     ...(reply.pickupStoppedAt ? { stoppedAt: reply.pickupStoppedAt } : {}) };
 }
@@ -710,14 +726,7 @@ export async function syncGoalPickupRecoveryNow(conversationId: string, replyId:
   if (stoppedAt) reply.pickupStoppedAt = stoppedAt;
   if (nextAt !== undefined) reply.pickupNextAt = nextAt;
   else delete reply.pickupNextAt;
-  try {
-    await writeDurableNow(GOAL_REPLIES_STATE, snapshotGoalReplies());
-  } catch (error) {
-    if (goalReplies.get(conversationId) === reply) goalReplies.set(conversationId, previous);
-    persistGoalRepliesSoon();
-    throw error;
-  }
-  return true;
+  return persistGoalPickupNow(reply, previous);
 }
 
 /** One reply acceptance, as the recorder boundary freezes it. */

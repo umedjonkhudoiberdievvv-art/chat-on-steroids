@@ -45,6 +45,72 @@ const accept = (conversationId: string, eventSeq: number, replyId = `reply-${con
   goal.acceptGoalReplyNow({ conversationId, sessionId: `session-${conversationId}`, replyId, turnId: `turn-${conversationId}`, eventSeq, blocked: true });
 const ledger = () => new Map(goal.snapshotGoalReplies().replies.map(row => [row.conversationId, row]));
 
+describe('Goal pickup persistence', () => {
+  const conversationId = 'goal-pickup-revoked';
+  const replyId = 'reply-pickup-revoked';
+  beforeEach(() => {
+    const acceptedAt = Date.now();
+    goal.restoreGoalReplies({ version: 1, savedAt: acceptedAt, replies: [{
+      conversationId, replyId, sessionId: 'session-pickup', turnId: 'turn-pickup',
+      eventSeq: 42, acceptedAt, state: 'pending'
+    }] });
+  });
+
+  // Run at the rename boundary: the pickup has staged its fields but has not yet committed.
+  function duringNextSave(action: () => void): void {
+    const real = fs.rename.bind(fs);
+    let first = true;
+    vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (first && String(to).includes('goal-replies')) {
+        first = false;
+        action();
+      }
+      return real(from, to);
+    });
+  }
+
+  it.each(['reservation', 'mirror'])('does not revive a retired reply after a failed %s, even on restart', async kind => {
+    duringNextSave(() => {
+      goal.retireGoalDraftsFor(conversationId);
+      throw new Error('disk busy');
+    });
+    const now = Date.now();
+    await expect(kind === 'reservation'
+      ? goal.recordGoalPickupAttemptNow(conversationId, replyId, now, now + 1)
+      : goal.syncGoalPickupRecoveryNow(conversationId, replyId, { attempts: 3, nextAt: now + 1, stoppedAt: now })
+    ).rejects.toThrow('disk busy');
+    await flushDurable();
+    expect(goal.goalPendingReplyFor(conversationId)).toBeNull();
+    goal.restoreGoalReplies(await readDurable<ReturnType<typeof goal.snapshotGoalReplies>>(goal.GOAL_REPLIES_STATE));
+    expect(ledger().get(conversationId)?.state).toBe('handled');
+    expect(ledger().get(conversationId)).not.toHaveProperty('pickupAttempts');
+    expect(ledger().get(conversationId)).not.toHaveProperty('pickupNextAt');
+    expect(ledger().get(conversationId)).not.toHaveProperty('pickupStoppedAt');
+  });
+
+  it('does not offer a reload if the reply was retired during a successful reservation', async () => {
+    duringNextSave(() => { goal.retireGoalDraftsFor(conversationId); });
+    const reserved = await goal.recordGoalPickupAttemptNow(conversationId, replyId, Date.now());
+    await flushDurable();
+    expect(reserved).toBeNull();
+    expect(goal.goalPendingReplyFor(conversationId)).toBeNull();
+  });
+
+  it('preserves a later shared pickup budget when an earlier reservation fails', async () => {
+    const now = Date.now();
+    let mirrored!: Promise<boolean>;
+    duringNextSave(() => {
+      mirrored = goal.syncGoalPickupRecoveryNow(conversationId, replyId, { attempts: 3, nextAt: now + 2, stoppedAt: now });
+      throw new Error('disk busy');
+    });
+    await expect(goal.recordGoalPickupAttemptNow(conversationId, replyId, now, now + 1)).rejects.toThrow('disk busy');
+    await mirrored;
+    await flushDurable();
+    goal.restoreGoalReplies(await readDurable<ReturnType<typeof goal.snapshotGoalReplies>>(goal.GOAL_REPLIES_STATE));
+    expect(goal.goalPendingReplyFor(conversationId)).toMatchObject({ pickupAttempts: 3, pickupNextAt: now + 2, pickupStoppedAt: now });
+  });
+});
+
 describe('Goal reply acceptance', () => {
   it('keeps another chat\'s accepted reply when this chat\'s save is refused', async () => {
     let refuse!: (error: Error) => void;
