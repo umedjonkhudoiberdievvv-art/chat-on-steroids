@@ -10,6 +10,13 @@ extension after updating the app**. If their bridge protocols are incompatible,
 the app refuses the extension and asks you to reload the matching copy.
 
 
+## [2.1.66] — Plugin and skill catalogs, feedback privacy
+
+- Reuse plugin cards and tool lists during search and refresh. Read skill metadata in bounded batches and recheck the selected skill when it runs.
+- Mask recognized personal details and secrets in the GitHub issue link and any overflow text copied to the clipboard. Opening the form still sends the prefilled fields to GitHub.
+- Check Windows x64 release files separately from the full platform set and verify the identity of Firefox update offers.
+- See the [release notes, upgrade steps and verification limits](docs/release-notes/v2.1.66.md).
+
 ## [2.1.65] — 2026-12-12
 
 - Preserve chat ownership, stored history and command completion when identity evidence arrives late.

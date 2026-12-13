@@ -1,12 +1,12 @@
 <p align="center"><img src="docs/images/readme-hero.svg?v=2" width="960" alt="Turn ChatGPT into Codex-style local coding. Chat On Steroids: Your files. Your terminal. Your ChatGPT plan." /></p>
 
 <p align="center">
-  <a href="https://github.com/totec448-spec/chat-on-steroids/releases/latest/download/Chat-On-Steroids-Setup-x64.exe"><img src="docs/images/download-windows.svg" width="208" height="56" alt="Download for Windows x64" /></a>&nbsp;
-  <a href="https://github.com/totec448-spec/chat-on-steroids/releases/latest/download/Chat-On-Steroids-macOS-arm64.dmg"><img src="docs/images/download-macos.svg" width="208" height="56" alt="Download for macOS Apple silicon" /></a>&nbsp;
-  <a href="https://github.com/totec448-spec/chat-on-steroids/releases/latest/download/Chat-On-Steroids-Linux-x64.deb"><img src="docs/images/download-linux.svg" width="208" height="56" alt="Download for Linux x64" /></a>
+  <a href="https://github.com/umedjonkhudoiberdievvv-art/chat-on-steroids/releases/latest"><img src="docs/images/download-windows.svg" width="208" height="56" alt="Windows x64: latest fork release and checksums" /></a>
 </p>
 
-<p align="center"><a href="https://github.com/totec448-spec/chat-on-steroids/releases/latest">All downloads</a></p>
+<p align="center"><strong>Community fork</strong> · <a href="https://github.com/umedjonkhudoiberdievvv-art/chat-on-steroids/releases">All fork releases and previews</a> · <a href="docs/release-notes/v2.1.66.md">2.1.66 upgrade guide</a></p>
+
+Choose a release first. Only the files under its **Assets** belong to that build. Check the installer against its <code>SHA256SUMS.txt</code> and use the browser extension from the same build. A preview may have the same app version as a later release. The <a href="https://github.com/totec448-spec/chat-on-steroids/releases">upstream project</a> publishes separate builds.
 
 <p align="center"><sub>Independent beta. Use at your own risk and within your provider's rules. <a href="#responsible-use-and-provider-rules">Read the usage notice</a> before connecting.</sub></p>
 
@@ -129,13 +129,13 @@ This notice states the project's intended use; it does not certify compliance or
 <details>
 <summary>Requirements &amp; installation notes</summary>
 
-Windows 10/11, **macOS 13 Ventura or newer**, or a current desktop Linux. Chrome 125+, current Edge or Brave, plus a ChatGPT account/workspace that can create custom MCP apps (availability depends on your plan and workspace policy). [Check account availability](https://help.openai.com/en/articles/12584461-developer-mode-and-mcp-apps-in-chatgpt).
+The source targets Windows 10/11, **macOS 13 Ventura or newer**, and current desktop Linux. Not every fork release ships all targets. Use Chrome 125+, current Edge or Brave, plus a ChatGPT account/workspace that can create custom MCP apps (availability depends on your plan and workspace policy). [Check account availability](https://help.openai.com/en/articles/12584461-developer-mode-and-mcp-apps-in-chatgpt).
 
-- **Unsigned beta:** Windows is not publisher-signed; macOS is unsigned and unnotarized. Verify the package against the release checksums. Because of that, macOS asks once after each update for your login password so the new version can open its saved keys ("chat-on-steroids Safe Storage"); choose **Always Allow**. Until you answer, chats and the browser connection wait, and the app says so.
+- **Unsigned beta:** Windows is not publisher-signed; macOS builds are ad-hoc signed and not notarized. Verify the package against the release checksums. After an update, macOS may ask for access to "chat-on-steroids Safe Storage" before chats and the browser connection can resume. Check which app is requesting access before granting it.
 - **Linux:** a Secret Service keyring is required. Prefer the DEB; when unprivileged user namespaces are disabled, the AppImage launcher can fall back to <code>--no-sandbox</code>.
 - **Permissions:** choose your approved folders and review capabilities before connecting. Fresh installs enable Core capabilities and two workers; Windows also enables Desktop permissions. Shell commands run with your normal user privileges.
 - **Languages:** English, German, Spanish, French, Korean, Portuguese (Brazil and Portugal), Russian, Turkish, Vietnamese, Japanese, and Simplified and Traditional Chinese. Choose one in **Appearance → Language**.
-- **After updating:** the browser extension updates itself once no chat is busy. If CoS asks you to refresh its apps in ChatGPT, do so; **Automatic plugin refresh** in Settings can do it for you.
+- **After updating:** let active chats finish so the bundled extension can reload. If it still shows an older build, check the folder in **Settings → Setup → Open extension folder**, reload the extension in your browser and refresh the ChatGPT tab. If CoS asks you to refresh its apps in ChatGPT, do so; **Automatic plugin refresh** in Settings can do it for you.
 
 </details>
 
