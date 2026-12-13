@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir } from 'node:fs/promises';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
 import * as projects from '../src/main/projects.js';
@@ -13,10 +12,12 @@ import { dispatch, ok } from '../src/main/mcp/kernel.js';
 import { initSessionStore, readEvents, flushSessions, resetSessionStoreForTests, setSessionOrigin, unsetSessionRootForTests } from '../src/main/session/store.js';
 import { recordChatObservations, recordRequestEvidence, sessionForConversation, flushRecorder, resetRecorderForTests } from '../src/main/session/recorder.js';
 import { setChatsTrusted } from '../src/main/session/trusted-chats.js';
+import { makeTempDir, removeTempDir } from './helpers.js';
 
 // Synthetic page events and SDK ingress; real recorder, project resolver, ledger and dispatcher.
 it('offers only to an exactly correlated, trusted Core turn once, without duplicating facts into the journal', async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), 'cos-memory-kernel-'));
+  // Match roots:add: store the canonical root, not macOS's /var alias for /private/var.
+  const dir = await makeTempDir('cos-memory-kernel-');
   const chat = randomUUID(), request = 'wfr_' + randomUUID().replaceAll('-', '');
   try {
     initConfigPath(dir); initDurableStore(dir); initSessionStore(dir); initMemoryStore(dir);
@@ -26,6 +27,7 @@ it('offers only to an exactly correlated, trusted Core turn once, without duplic
     const folder = path.join(dir, 'project');
     await mkdir(folder);
     const project = await addProject(folder, { chatgpt: 'later' });
+    expect(project.path).toBe(folder);
     const fact = (await rememberProjectMemory(project.id, 'Electron runtime channel cobalt'))[0]!;
     const now = Date.now();
     await recordChatObservations(chat, [
@@ -113,6 +115,6 @@ it('offers only to an exactly correlated, trusted Core turn once, without duplic
     await setChatsTrusted([chat], false);
     await flushRecorder(); await flushSessions(); await flushDurable();
     resetRecorderForTests(); resetSessionStoreForTests(); unsetSessionRootForTests(); resetDurableForTests();
-    await rm(dir, { recursive: true, force: true });
+    await removeTempDir(dir);
   }
 }, 15000);
