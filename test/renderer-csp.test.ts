@@ -21,9 +21,16 @@ describe('isolated static ChatGPT illustration policy', () => {
     scan(new URL('../src/main/', import.meta.url));
     expect(registrations).toEqual(['index.ts']);
   });
-  it('ships the same policy as a meta fallback in the main window page', () => {
+  it('retains the full response header but only meta-compatible directives in the page', () => {
+    const main = readFileSync(new URL('../src/main/index.ts', import.meta.url), 'utf8');
     const html = readFileSync(new URL('../src/renderer/index.html', import.meta.url), 'utf8');
-    expect(html).toContain(`http-equiv="Content-Security-Policy" content="${RENDERER_CONTENT_SECURITY_POLICY}"`);
+    expect(main).toMatch(/'Content-Security-Policy':\s*\[\s*RENDERER_CONTENT_SECURITY_POLICY\s*\]/);
+    // Chromium reports a renderer error for frame-ancestors in a meta policy.
+    const fallback = RENDERER_CONTENT_SECURITY_POLICY.split('; ')
+      .filter(directive => directive !== "frame-ancestors 'none'").join('; ');
+    const policies = [...html.matchAll(/<meta\s+http-equiv="Content-Security-Policy"\s+content="([^"]*)"/gi)];
+    expect(policies.map(match => match[1])).toEqual([fallback]);
+    expect(html).not.toMatch(/<meta\b[^>]*\bframe-ancestors\b/i);
   });
 
   it('allows only the first-party image origin, not remote scripts, frames, network calls or wildcard hosts', () => {
