@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
-import { createReadStream, existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, lstatSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { strFromU8, unzipSync } from 'fflate';
+import { FIREFOX_ADDON_ID, FIREFOX_XPI as FIREFOX, FIREFOX_UPDATES, firefoxUpdateManifest } from './firefox-update-manifest.mjs';
 
 /** The files release.yml publishes, in its SHA256SUMS.txt order. */
 export const RELEASE_FILES = [
@@ -22,72 +23,151 @@ export const RELEASE_FILES = [
   'firefox-updates.json'
 ];
 const EXTENSION = 'Chat-On-Steroids-Extension.zip';
-const FIREFOX = 'Chat-On-Steroids-Firefox.xpi';
-const FIREFOX_UPDATES = 'firefox-updates.json';
+const SETUP = 'Chat-On-Steroids-Setup-x64.exe';
+const SOURCES = 'Chat-On-Steroids-Native-Sources.tar.gz';
+const EVIDENCE = 'TEST-EVIDENCE.md';
+const SUMS = 'SHA256SUMS.txt';
+// This is an explicit, smaller delivery contract, never inferred from missing files.
+const WINDOWS_FILES = [SETUP, EXTENSION, SOURCES, EVIDENCE];
 
-function sha256(file) {
-  return new Promise((resolve, reject) => {
-    const hash = createHash('sha256');
-    createReadStream(file).on('data', chunk => hash.update(chunk)).on('error', reject).on('end', () => resolve(hash.digest('hex')));
-  });
+async function inspectFile(file, name, problems) {
+  const hash = createHash('sha256');
+  let header;
+  let hasText = false;
+  for await (const chunk of createReadStream(file)) {
+    hash.update(chunk);
+    header ??= chunk;
+    if (name === EVIDENCE && !hasText) hasText = !!chunk.toString('utf8').trim();
+  }
+  // The NSIS bootstrap itself may be 32-bit even for an x64 payload. Only check
+  // the package format here; architecture is verified by the native runner.
+  if (name === SETUP && !(header?.length >= 64 && header.readUInt16LE(0) === 0x5a4d &&
+      header.readUInt32LE(60) <= header.length - 4 && header.readUInt32LE(header.readUInt32LE(60)) === 0x4550)) {
+    problems.push(SETUP+' is not a Windows executable.');
+  }
+  if (name === SOURCES && header?.subarray(0, 3).toString('hex') !== '1f8b08') problems.push(SOURCES+' is not a gzip archive.');
+  if (name === EVIDENCE && !hasText) problems.push(EVIDENCE+' is empty.');
+  return hash.digest('hex');
 }
 
-/**
- * What a user downloads, checked after publishing: every file is there and matches the published
- * checksum, and the published extension package is the tagged version with its build stamp (#568, #572).
- * Returns the problems in plain sentences; an empty list means the release is sound.
- */
-export async function verifyReleaseAssets({ dir, tag }) {
-  const sumsFile = path.join(dir, 'SHA256SUMS.txt');
+function extensionMetadata(bytes, name, problems) {
+  let entries;
+  try {
+    // Do not inflate scripts, images and signatures just to read two tiny files.
+    entries = unzipSync(bytes, { filter: entry => entry.name === 'manifest.json' ||
+      (name === EXTENSION && entry.name === 'build-stamp.txt') });
+  } catch {
+    problems.push(name+' is not a readable ZIP archive.');
+    return;
+  }
+  if (name === EXTENSION && (!entries['build-stamp.txt'] || !strFromU8(entries['build-stamp.txt']).trim())) {
+    problems.push(EXTENSION+' is missing build-stamp.txt.');
+  }
+  try {
+    const manifest = JSON.parse(strFromU8(entries['manifest.json']));
+    if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) throw new Error();
+    return manifest;
+  } catch {
+    problems.push(name+' has an invalid manifest.json.');
+  }
+}
+
+/** Verify the full release unless the caller explicitly requests the Windows-only profile. */
+export async function verifyReleaseAssets({ dir, tag, profile = 'all' }) {
+  if (!['all', 'windows-x64'].includes(profile)) return ['Unknown release profile.'];
+  const windows = profile === 'windows-x64';
+  const files = windows ? WINDOWS_FILES : RELEASE_FILES;
+  const match = /^v(\d+\.\d+\.\d+)(?:-chat-sync\.[1-9]\d*)?$/.exec(tag);
+  if (windows && !match) return ['Expected vX.Y.Z or vX.Y.Z-chat-sync.N for a Windows x64 release.'];
+  if (!windows && !/^v?\d+\.\d+\.\d+$/.test(tag)) return ['Expected a three-part release tag for the full release.'];
+  const wanted = windows ? match[1] : tag.replace(/^v/, '');
+  const sumsFile = path.join(dir, SUMS);
   if (!existsSync(sumsFile)) return ['SHA256SUMS.txt is missing from the release.'];
-  const sums = new Map(readFileSync(sumsFile, 'utf8').split('\n').map(line => line.trim().split(/\s+\*?/)).filter(parts => parts.length === 2)
-    .map(([hash, name]) => [name, hash.toLowerCase()]));
   const problems = [];
-  for (const name of RELEASE_FILES) {
+  const sums = new Map();
+  let lines;
+  try { lines = readFileSync(sumsFile, 'utf8').split('\n'); }
+  catch { return ['SHA256SUMS.txt could not be read.']; }
+  for (const [index, line] of lines.entries()) {
+    if (!line.trim()) continue;
+    const parts = /^([0-9a-f]{64})\s+\*?(\S+)$/i.exec(line.trim());
+    if (!parts) { problems.push('Invalid checksum on line '+(index + 1)+' of SHA256SUMS.txt.'); continue; }
+    const [, hash, name] = parts;
+    if (sums.has(name)) problems.push('Duplicate checksum for '+name+'.');
+    if (windows && !files.includes(name)) problems.push('Unexpected Windows release checksum: '+name+'.');
+    sums.set(name, hash.toLowerCase());
+  }
+  if (windows) {
+    for (const name of readdirSync(dir)) {
+      if (name !== SUMS && !files.includes(name)) problems.push('Unexpected Windows release asset: '+name+'.');
+    }
+  }
+  const manifests = new Map();
+  let firefoxHash, updatesBytes;
+  for (const name of files) {
     const file = path.join(dir, name);
-    if (!existsSync(file)) { problems.push(`${name} is missing from the release.`); continue; }
-    if (!sums.has(name)) { problems.push(`${name} is not listed in SHA256SUMS.txt.`); continue; }
-    if (await sha256(file) !== sums.get(name)) problems.push(`${name} does not match its SHA256SUMS.txt checksum.`);
+    if (!existsSync(file)) { problems.push(name+' is missing from the release.'); continue; }
+    if (!sums.has(name)) { problems.push(name+' is not listed in SHA256SUMS.txt.'); continue; }
+    try {
+      if (!lstatSync(file).isFile()) { problems.push(name+' is not a regular file.'); continue; }
+      let actual;
+      if (name === EXTENSION || name === FIREFOX) {
+        // Hash precisely the archive whose manifest we inspect, including for Firefox updates.
+        const bytes = readFileSync(file);
+        actual = createHash('sha256').update(bytes).digest('hex');
+        if (name === FIREFOX) firefoxHash = actual;
+        manifests.set(name, extensionMetadata(bytes, name, problems));
+      } else if (name === FIREFOX_UPDATES) {
+        updatesBytes = readFileSync(file);
+        actual = createHash('sha256').update(updatesBytes).digest('hex');
+      } else {
+        actual = await inspectFile(file, windows ? name : undefined, problems);
+      }
+      if (actual !== sums.get(name)) problems.push(name+' does not match its SHA256SUMS.txt checksum.');
+    } catch { problems.push(name+' could not be read.'); }
   }
-  const wanted = tag.replace(/^v/, '');
-  const extension = path.join(dir, EXTENSION);
-  if (existsSync(extension)) {
-    const entries = unzipSync(readFileSync(extension));
-    const stamp = entries['build-stamp.txt'] ? strFromU8(entries['build-stamp.txt']).trim() : '';
-    if (!stamp) problems.push(`${EXTENSION} is missing build-stamp.txt.`);
-    const manifest = entries['manifest.json'] ? JSON.parse(strFromU8(entries['manifest.json'])) : null;
-    const version = manifest?.version ?? null;
-    if (version !== wanted) problems.push(`The extension in ${EXTENSION} is version ${version ?? 'unknown'}, not ${wanted}.`);
+  const extension = manifests.get(EXTENSION);
+  if (extension && extension.version !== wanted) {
+    problems.push('The extension in '+EXTENSION+' is version '+(extension.version ?? 'unknown')+', not '+wanted+'.');
   }
-  // Firefox installs what firefox-updates.json names, after checking its hash: both must be this tag's.
-  const firefox = path.join(dir, FIREFOX);
-  const updates = path.join(dir, FIREFOX_UPDATES);
-  if (existsSync(firefox) && existsSync(updates)) {
-    const entries = unzipSync(readFileSync(firefox));
-    const version = entries['manifest.json'] ? JSON.parse(strFromU8(entries['manifest.json'])).version ?? null : null;
-    // A fourth part is the same release signed under another number, because Mozilla never signs
-    // one twice (publish.yml `firefox_build`; v2.1.43 shipped add-on 2.1.43.1).
-    const ours = typeof version === 'string' && (version === wanted || (version.startsWith(`${wanted}.`) && /^[1-9]\d{0,2}$/.test(version.slice(wanted.length + 1))));
-    if (!ours) problems.push(`The add-on in ${FIREFOX} is version ${version ?? 'unknown'}, not ${wanted}.`);
-    let offered = [];
-    try { offered = Object.values(JSON.parse(readFileSync(updates, 'utf8')).addons ?? {}).flatMap(addon => addon.updates ?? []); } catch { /* reported below */ }
-    const hash = `sha256:${await sha256(firefox)}`;
-    if (!offered.some(update => update.version === (ours ? version : wanted) && update.update_hash === hash && String(update.update_link).endsWith(`/v${wanted}/${FIREFOX}`))) {
-      problems.push(`${FIREFOX_UPDATES} does not offer ${FIREFOX} of ${tag} with its checksum.`);
+  const firefox = manifests.get(FIREFOX);
+  if (firefox) {
+    if (firefox.browser_specific_settings?.gecko?.id !== FIREFOX_ADDON_ID) problems.push(FIREFOX+' has an unexpected Firefox add-on ID.');
+    const version = firefox.version;
+    // A fourth part is a Firefox-only rebuild of the same tagged release.
+    const ours = typeof version === 'string' && (version === wanted || (version.startsWith(wanted+'.') && /^[1-9]\d{0,2}$/.test(version.slice(wanted.length + 1))));
+    if (!ours) problems.push('The add-on in '+FIREFOX+' is version '+(version ?? 'unknown')+', not '+wanted+'.');
+    if (updatesBytes) {
+      let offered;
+      try { offered = JSON.parse(updatesBytes.toString('utf8')).addons?.[FIREFOX_ADDON_ID]?.updates; }
+      catch { /* The missing offer is reported below. */ }
+      const expected = firefoxUpdateManifest({ version: ours ? version : wanted, sha256: firefoxHash }).addons[FIREFOX_ADDON_ID].updates[0];
+      if (!Array.isArray(offered) || !offered.some(update => update?.version === expected.version &&
+          update.update_hash === expected.update_hash && update.update_link === expected.update_link)) {
+        problems.push(FIREFOX_UPDATES+' does not offer '+FIREFOX+' of '+tag+' with its checksum.');
+      }
     }
   }
   return problems;
 }
 
 async function main() {
-  const [dir, tag, report] = process.argv.slice(2);
-  if (!dir || !tag) throw new Error('Usage: node scripts/verify-release-assets.mjs <folder> <tag> [report.md]');
-  const problems = await verifyReleaseAssets({ dir, tag });
-  if (report) writeFileSync(report, problems.map(problem => `- ${problem}`).join('\n') + '\n');
+  const args = process.argv.slice(2);
+  const profiles = args.filter(arg => arg.startsWith('--profile='));
+  const positional = args.filter(arg => !arg.startsWith('--profile='));
+  const [dir, tag, report] = positional;
+  if (!dir || !tag || profiles.length > 1 || positional.length > 3 || positional.some(arg => arg.startsWith('--'))) {
+    throw new Error('Usage: node scripts/verify-release-assets.mjs <folder> <tag> [report.md] [--profile=windows-x64]');
+  }
+  const profile = profiles.length ? profiles[0].slice('--profile='.length) : 'all';
+  const problems = await verifyReleaseAssets({ dir, tag, profile });
+  if (report) writeFileSync(report, problems.map(problem => '- '+problem).join('\n') + '\n');
   if (problems.length) {
     for (const problem of problems) console.error(problem);
     process.exitCode = 1;
-  } else console.log(`${tag}: all ${RELEASE_FILES.length} files match SHA256SUMS.txt and the extension package is the tagged build.`);
+  } else {
+    const count = profile === 'windows-x64' ? WINDOWS_FILES.length : RELEASE_FILES.length;
+    console.log(tag+' ('+profile+'): all '+count+' files match SHA256SUMS.txt and the extension package is the tagged build.');
+  }
 }
-
 if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) await main();

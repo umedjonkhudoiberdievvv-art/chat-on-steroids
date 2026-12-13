@@ -1,14 +1,14 @@
 import { createHash } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it } from 'vitest';
-import { strToU8, zipSync } from 'fflate';
+import { gzipSync, strToU8, zipSync } from 'fflate';
 // @ts-expect-error The checker is a plain Node script without type declarations.
 import { RELEASE_FILES as files, verifyReleaseAssets as verify } from '../scripts/verify-release-assets.mjs';
 
 const RELEASE_FILES = files as string[];
-const verifyReleaseAssets = verify as (options: { dir: string; tag: string }) => Promise<string[]>;
+const verifyReleaseAssets = verify as (options: { dir: string; tag: string; profile?: string }) => Promise<string[]>;
 
 const EXTENSION_FILES = ['background.js', 'chatgpt-dom.js', 'content.js', 'fiber.js', 'overlay.css', 'popup.html', 'popup.css', 'popup.js',
   'icons/icon16.png', 'icons/icon32.png', 'icons/icon48.png', 'icons/icon128.png', 'LICENSE'];
@@ -16,7 +16,7 @@ let dir = '';
 afterEach(() => { if (dir) rmSync(dir, { recursive: true, force: true }); dir = ''; });
 
 /** A complete, correct release folder; `change` edits it before the checksums are written. */
-function release(change: { manifest?: object; stamp?: string | null; omit?: string; afterSums?: () => void; firefoxVersion?: string; updatesVersion?: string; updatesHash?: string; updatesRelease?: string } = {}) {
+function release(change: { manifest?: object; stamp?: string | null; omit?: string; afterSums?: () => void; firefoxVersion?: string; updatesVersion?: string; updatesHash?: string; updatesRelease?: string; firefoxId?: string; updatesId?: string; updates?: unknown[] } = {}) {
   dir = mkdtempSync(path.join(tmpdir(), 'release-'));
   const extensionEntries: Record<string, Uint8Array> = {
     'manifest.json': strToU8(JSON.stringify(change.manifest ?? { version: '2.1.21' }))
@@ -26,8 +26,8 @@ function release(change: { manifest?: object; stamp?: string | null; omit?: stri
   }
   for (const name of EXTENSION_FILES) extensionEntries[name] = strToU8(name);
   const xpi = zipSync({ 'manifest.json': strToU8(JSON.stringify({ version: change.firefoxVersion ?? '2.1.21',
-    browser_specific_settings: { gecko: { id: 'companion@chatonsteroids.app' } } })), 'META-INF/cose.sig': strToU8('signature') });
-  const updates = Buffer.from(JSON.stringify({ addons: { 'companion@chatonsteroids.app': { updates: [{
+    browser_specific_settings: { gecko: { id: change.firefoxId ?? 'companion@chatonsteroids.app' } } })), 'META-INF/cose.sig': strToU8('signature') });
+  const updates = Buffer.from(JSON.stringify({ addons: { [change.updatesId ?? 'companion@chatonsteroids.app']: { updates: change.updates ?? [{
     version: change.updatesVersion ?? '2.1.21',
     update_link: `https://github.com/umedjonkhudoiberdievvv-art/chat-on-steroids/releases/download/v${change.updatesRelease ?? change.updatesVersion ?? '2.1.21'}/Chat-On-Steroids-Firefox.xpi`,
     update_hash: `sha256:${change.updatesHash ?? createHash('sha256').update(xpi).digest('hex')}` }] } } }));
@@ -98,4 +98,93 @@ it('accepts a Firefox-only fourth version part of this release, and nothing loos
       .toContain(`The add-on in Chat-On-Steroids-Firefox.xpi is version ${version}, not 2.1.21.`);
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+it('checks the signed XPI identity and only the update offered for that same add-on', async () => {
+  const expected = 'firefox-updates.json does not offer Chat-On-Steroids-Firefox.xpi of v2.1.21 with its checksum.';
+  expect(await verifyReleaseAssets({ dir: release({ updatesId: 'other@example.test' }), tag: 'v2.1.21' })).toEqual([expected]);
+  rmSync(dir, { recursive: true, force: true });
+  expect(await verifyReleaseAssets({ dir: release({ firefoxId: 'other@example.test' }), tag: 'v2.1.21' }))
+    .toContain('Chat-On-Steroids-Firefox.xpi has an unexpected Firefox add-on ID.');
+  rmSync(dir, { recursive: true, force: true });
+  expect(await verifyReleaseAssets({ dir: release({ updates: [null] }), tag: 'v2.1.21' })).toEqual([expected]);
+});
+
+it('preserves checksum and archive diagnostics instead of losing the report on a bad archive', async () => {
+  const folder = release({ afterSums: () => {
+    writeFileSync(path.join(dir, 'Chat-On-Steroids-Extension.zip'), 'incomplete ZIP');
+    writeFileSync(path.join(dir, 'Chat-On-Steroids-Firefox.xpi'), zipSync({ 'manifest.json': strToU8('not JSON') }));
+  } });
+  expect(await verifyReleaseAssets({ dir: folder, tag: 'v2.1.21' })).toEqual(expect.arrayContaining([
+    'Chat-On-Steroids-Extension.zip does not match its SHA256SUMS.txt checksum.',
+    'Chat-On-Steroids-Extension.zip is not a readable ZIP archive.',
+    'Chat-On-Steroids-Firefox.xpi has an invalid manifest.json.'
+  ]));
+});
+
+const winProfile = { profile: 'windows-x64', tag: 'v2.1.66' } as const;
+function windowsRelease(version = '2.1.66', replace: Record<string, Uint8Array> = {}) {
+  dir = mkdtempSync(path.join(tmpdir(), 'cos-win-'));
+  const exe = Buffer.alloc(80);
+  exe.write('MZ'); exe.writeUInt32LE(64, 60); exe.write('PE\0\0', 64);
+  const extension = zipSync({ 'manifest.json': strToU8(JSON.stringify({ version })), 'build-stamp.txt': strToU8('7b3057119b13\n') });
+  const assets = {
+    'Chat-On-Steroids-Setup-x64.exe': exe,
+    'Chat-On-Steroids-Extension.zip': extension,
+    'Chat-On-Steroids-Native-Sources.tar.gz': gzipSync(strToU8('native source fixture')),
+    'TEST-EVIDENCE.md': strToU8('# Test evidence\n'),
+    ...replace
+  };
+  const lines = Object.entries(assets).map(([name, bytes]) => {
+    writeFileSync(path.join(dir, name), bytes);
+    return createHash('sha256').update(bytes).digest('hex')+' *'+name;
+  });
+  writeFileSync(path.join(dir, 'SHA256SUMS.txt'), lines.join('\r\n')+'\r\n');
+  return dir;
+}
+
+it('requires an explicit Windows profile; a Windows-only delivery cannot pass the full release check', async () => {
+  const folder = windowsRelease();
+  expect(await verifyReleaseAssets({ dir: folder, ...winProfile })).toEqual([]);
+  expect(await verifyReleaseAssets({ dir: folder, tag: winProfile.tag })).toContain('Chat-On-Steroids-Setup-arm64.exe is missing from the release.');
+  expect(await verifyReleaseAssets({ dir: folder, ...winProfile, profile: 'win' })).not.toEqual([]);
+  expect(await verifyReleaseAssets({ dir: folder, ...winProfile, tag: 'v2.1.65' })).toContain(
+    'The extension in Chat-On-Steroids-Extension.zip is version 2.1.66, not 2.1.65.');
+});
+
+it('accepts the documented chat-sync build suffix only with an explicit Windows profile', async () => {
+  const folder = windowsRelease('2.1.65');
+  expect(await verifyReleaseAssets({ dir: folder, ...winProfile, tag: 'v2.1.65-chat-sync.1' })).toEqual([]);
+  for (const bad of ['v2.1.65-chat-sync.0', 'v2.1.65-chat-sync.1-extra', 'v2.1.65-rc.1', 'v2x1x65']) {
+    expect(await verifyReleaseAssets({ dir: folder, ...winProfile, tag: bad })).not.toEqual([]);
+  }
+});
+
+it.each(['TEST-EVIDENCE.md', 'Chat-On-Steroids-Native-Sources.tar.gz'])('requires %s and its checksum', async name => {
+  const folder = windowsRelease();
+  writeFileSync(path.join(folder, name), 'changed');
+  expect(await verifyReleaseAssets({ dir: folder, ...winProfile })).toContain(name+' does not match its SHA256SUMS.txt checksum.');
+  rmSync(path.join(folder, name));
+  expect(await verifyReleaseAssets({ dir: folder, ...winProfile })).toContain(name+' is missing from the release.');
+});
+
+it('rejects a mislabeled installer, empty evidence and unexpected assets even if checksums agree', async () => {
+  const folder = windowsRelease('2.1.66', {
+    'Chat-On-Steroids-Setup-x64.exe': zipSync({ 'manifest.json': strToU8('{}') }),
+    'TEST-EVIDENCE.md': strToU8('  \n'),
+    'other.exe': strToU8('not part of the Windows release')
+  });
+  expect(await verifyReleaseAssets({ dir: folder, ...winProfile })).toEqual(expect.arrayContaining([
+    'Chat-On-Steroids-Setup-x64.exe is not a Windows executable.',
+    'TEST-EVIDENCE.md is empty.',
+    'Unexpected Windows release asset: other.exe.'
+  ]));
+});
+
+it('rejects a second checksum for the same artifact', async () => {
+  const folder = windowsRelease();
+  const file = path.join(folder, 'SHA256SUMS.txt');
+  const sums = readFileSync(file, 'utf8');
+  writeFileSync(file, sums+sums.split('\r\n')[0]+'\r\n');
+  expect(await verifyReleaseAssets({ dir: folder, ...winProfile })).toContain('Duplicate checksum for Chat-On-Steroids-Setup-x64.exe.');
 });
