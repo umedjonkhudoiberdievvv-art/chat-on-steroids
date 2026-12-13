@@ -534,6 +534,74 @@ it('retains unchanged cards on a push without retaining stale configuration or t
   expect(document.querySelector<HTMLInputElement>('#pluginDialog input[type=number]')!.value).toBe('50');
 });
 
+it('opens current settings from an already open detail and dismisses the detail on removal', async () => {
+  vi.resetModules();
+  const fresh = await import('../src/renderer/plugins.js');
+  fresh.initPlugins(); await tick();
+  const emit = api.onPluginsChanged!.mock.calls[0]![0] as (next: PluginSnapshot) => void;
+  document.querySelector<HTMLButtonElement>('.plugin-entry')!.click();
+  const next = structuredClone(state);
+  next.schemaRevision++;
+  next.plugins[0]!.name = 'Updated';
+  next.plugins[0]!.longestCallSeconds = 55;
+  emit(next);
+  expect(document.querySelector('#pluginDialogTitle')?.textContent).toBe('Updated');
+  document.querySelector<HTMLButtonElement>('.plugin-configure')!.click();
+  expect(document.querySelector<HTMLInputElement>('#pluginDialog input[type=number]')!.value).toBe('55');
+  expect(api.pluginsConfigure).not.toHaveBeenCalled();
+  document.querySelector<HTMLButtonElement>('.plugin-dialog-head button')!.click();
+  document.querySelector<HTMLButtonElement>('.plugin-entry')!.click();
+  expect(document.querySelector('[data-plugin-detail]')).not.toBeNull();
+  emit({ ...next, schemaRevision: next.schemaRevision + 1, plugins: [] });
+  expect(document.querySelector('#pluginDialog')).toBeNull();
+});
+
+it('rechecks local search and the full publication count when the language changes', async () => {
+  vi.resetModules();
+  const fresh = await import('../src/renderer/plugins.js');
+  const i18n = await import('../src/renderer/i18n.js');
+  state.plugins[0]!.tools = [{ name: 'List', exposedName: 'List', enabled: true, published: true }];
+  fresh.initPlugins(); await tick();
+  const search = document.querySelector<HTMLInputElement>('#pluginsSearch')!;
+  const card = document.querySelector<HTMLElement>('#pluginsInstalled .plugin-card')!;
+  document.querySelector<HTMLButtonElement>('.plugin-entry')!.click();
+  const summary = document.querySelector('.plugin-tools-summary')!;
+  expect(summary.textContent).toContain('1 available in ChatGPT');
+  search.value = 'локальная'; search.dispatchEvent(new dom.window.Event('input'));
+  expect(card.hidden).toBe(true);
+  i18n.setLanguage('ru');
+  expect(card.hidden).toBe(false);
+  expect(summary.textContent).toContain('доступно в ChatGPT: 1');
+  i18n.setLanguage('en');
+  expect(card.hidden).toBe(true);
+  expect(api.pluginsSnapshot).toHaveBeenCalledTimes(1);
+});
+
+it('finds a plugin by tool name, not settings, and forgets replaced names on a same-size push', async () => {
+  vi.resetModules();
+  const fresh = await import('../src/renderer/plugins.js');
+  state.plugins[0]!.tools = [{ name: 'Snapshot', exposedName: 'windows_snapshot', enabled: true }];
+  state.plugins[0]!.config = { region: 'not-a-search-term' };
+  fresh.initPlugins(); await tick();
+  const emit = api.onPluginsChanged!.mock.calls[0]![0] as (next: PluginSnapshot) => void;
+  const search = document.querySelector<HTMLInputElement>('#pluginsSearch')!;
+  const filter = (text: string) => { search.value = text; search.dispatchEvent(new dom.window.Event('input')); };
+  const card = document.querySelector<HTMLElement>('#pluginsInstalled .plugin-card')!;
+  filter('not-a-search-term');
+  expect(card.hidden).toBe(true);
+  filter(' SnApShot ');
+  expect(card.hidden).toBe(false);
+  const next = structuredClone(state);
+  next.schemaRevision++;
+  next.plugins[0]!.tools = [{ name: 'Find', exposedName: 'windows_find', enabled: true }];
+  emit(next);
+  expect(document.querySelector('#pluginsInstalled .plugin-card')).toBe(card);
+  expect(card.hidden).toBe(true);
+  filter('windows_find');
+  expect(card.hidden).toBe(false);
+  expect(api.pluginsSnapshot).toHaveBeenCalledTimes(1);
+});
+
 it('keeps installed controls while filtering, and applies an active query to newly pushed cards', async () => {
   vi.resetModules();
   const fresh = await import('../src/renderer/plugins.js');

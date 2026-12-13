@@ -1,4 +1,4 @@
-import { ui, t, tn } from './i18n.js';
+import { onLanguageChange, ui, t, tn } from './i18n.js';
 import type { AppState } from '../shared/types.js';
 import type { SettingsPatch } from '../preload/index.js';
 import type { PluginSnapshot, PluginView, PluginCatalogEntry, PluginSource } from '../shared/plugins.js';
@@ -10,7 +10,7 @@ let pluginsLoaded = false;
 /** The first snapshot failed and none arrived since: the list says so, also when the search repaints it. */
 let pluginsLoadFailed = false;
 let epoch = 0;
-const cardSearch = new WeakMap<Element, () => string>();
+const cardSearch = new WeakMap<Element, (query: string) => boolean>();
 const installedCards = new WeakMap<Element, { key: string; update: (next: PluginView) => void }>();
 const renderedCatalogs = new WeakMap<HTMLElement, string>();
 let appState: AppState | null = null;
@@ -182,9 +182,9 @@ function showConnection(): void {
 function filterCards(parent: HTMLElement, query: string, noMatches: () => string): void {
   let any = false;
   for (const card of parent.children) {
-    const text = cardSearch.get(card);
-    if (!text) continue;
-    const match = !query || text().toLowerCase().includes(query);
+    const matches = cardSearch.get(card);
+    if (!matches) continue;
+    const match = !query || matches(query);
     if (!match && !card.hasAttribute('hidden')) card.querySelector('details[open]')?.removeAttribute('open');
     card.toggleAttribute('hidden', !match);
     if (match) any = true;
@@ -226,10 +226,15 @@ function renderInstalled(): void {
     const retained = previous && installedCards.get(previous);
     if (retained?.key === key) { retained.update(row); continue; }
     const card = el('article', 'plugin-card');
-    installedCards.set(card, { key, update: next => { plugin = next; } });
-    cardSearch.set(card, () => {
+    // Build the optional tool index once per snapshot and only when a search needs it.
+    // Do not index settings or tool argument schemas.
+    let toolNames: string | undefined;
+    installedCards.set(card, { key, update: next => { plugin = next; toolNames = undefined; } });
+    cardSearch.set(card, query => {
       const description = recipe ? t(recipe.description) : (plugin.source.kind === 'remote' ? t("Your connected MCP server.") : t("Your local MCP integration."));
-      return `${plugin.name} ${description}`;
+      if (`${plugin.name} ${description}`.toLowerCase().includes(query)) return true;
+      toolNames ??= plugin.tools.map(tool => `${tool.name}\n${tool.exposedName}`).join('\n').toLowerCase();
+      return toolNames.includes(query);
     });
     const open = button('', () => showPlugin(plugin)); open.className = 'plugin-entry';
     const title = el('div', 'plugin-card-title');
@@ -255,7 +260,13 @@ function renderInstalled(): void {
   if (catalog) renderCatalog(catalog);
   // Keep an open detail view on the same plugin after a tool or status change.
   const detail = document.querySelector<HTMLElement>('#pluginDialog [data-plugin-detail]');
-  if (detail) { const current = snapshot.plugins.find(plugin => plugin.id === detail.dataset.pluginDetail); if (current) renderPluginTools(detail, current); }
+  if (detail) {
+    const current = snapshot.plugins.find(plugin => plugin.id === detail.dataset.pluginDetail);
+    if (!current) { detail.closest('dialog')?.close(); return; }
+    const title = $('pluginDialogTitle');
+    if (title.textContent !== current.name) title.textContent = current.name;
+    renderPluginTools(detail, current);
+  }
 }
 /** Installation identity, not enabled state or a user-edited display name, owns catalog membership. */
 function availableRecipes(): PluginCatalogEntry[] {
@@ -274,7 +285,7 @@ function renderCatalog(parent: HTMLElement): void {
   parent.replaceChildren();
   for (const recipe of recipes) {
     const card = button('', () => showRecipe(recipe)); card.className = 'plugin-catalog-card';
-    cardSearch.set(card, () => `${recipe.name} ${recipe.description} ${t(recipe.description)}`);
+    cardSearch.set(card, query => `${recipe.name} ${recipe.description} ${t(recipe.description)}`.toLowerCase().includes(query));
     const text = el('span', 'plugin-card-title'); text.append(el('h3', '', recipe.name), el('p', 'muted', () => t(recipe.description)));
     card.append(art(recipe.icon), text); parent.append(card);
   }
@@ -283,7 +294,8 @@ function renderCatalog(parent: HTMLElement): void {
 }
 function renderPluginTools(parent: HTMLElement, plugin: PluginView): void {
     const published = plugin.tools.filter(tool => tool.published).length;
-    const publication = plugin.tools.some(tool => tool.published !== undefined) ? tn(" · {0} available in ChatGPT", " · {0} available in ChatGPT", published) : '';
+    const hasPublication = plugin.tools.some(tool => tool.published !== undefined);
+    const enabled = plugin.tools.filter(tool => tool.enabled).length;
     parent.replaceChildren();
     if (plugin.status === 'needs-auth' || plugin.status === 'authenticating') {
       const auth = el('div', 'plugin-auth');
@@ -293,7 +305,9 @@ function renderPluginTools(parent: HTMLElement, plugin: PluginView): void {
         : button(() => t("Sign in"), async () => { await mutate(window.api.pluginsAuthenticate(plugin.id), false); }, true));
       parent.append(auth);
     }
-    parent.append(el('h3', '', () => t("Tools")), el('p', 'plugin-tools-summary', () => t("{0}/{1} enabled{2} · This plugin only · Refresh ChatGPT after changes", [plugin.tools.filter(tool => tool.enabled).length, plugin.tools.length, publication])));
+    parent.append(el('h3', '', () => t("Tools")), el('p', 'plugin-tools-summary', () => t("{0}/{1} enabled{2} · This plugin only · Refresh ChatGPT after changes", [
+      enabled, plugin.tools.length, hasPublication ? tn(" · {0} available in ChatGPT", " · {0} available in ChatGPT", published) : ''
+    ])));
     if (plugin.error) parent.append(el('p', 'plugin-error', () => t(plugin.error!)));
     const tools = el('div', 'plugin-tools');
     for (const tool of plugin.tools) {
@@ -310,7 +324,13 @@ function showPlugin(plugin: PluginView): void {
   const { body } = dialog(plugin.name);
   const hero = el('div', 'plugin-detail-hero');
   const intro = el('div', 'plugin-detail-intro');
-  const configure = button(() => t("Configure Plugin"), () => showConfigure(plugin), true); configure.classList.add('plugin-configure');
+  const configure = button(() => t("Configure Plugin"), () => {
+    // A detail may have stayed open across a settings push. Open the latest
+    // record, but never repaint a configuration form once editing has begun.
+    const current = snapshot.plugins.find(row => row.id === plugin.id);
+    if (current) showConfigure(current);
+  }, true);
+  configure.classList.add('plugin-configure');
   intro.append(el('p', '', () => recipe ? t(recipe.description) : t("Your own MCP server, available in your conversations.")), configure);
   hero.append(art(recipe?.icon ?? plugin.catalogId ?? 'custom'), intro); body.append(hero);
   const tools = el('section', 'plugin-detail-tools'); tools.dataset.pluginDetail = plugin.id; renderPluginTools(tools, plugin); body.append(tools);
@@ -431,6 +451,7 @@ export function initPlugins(onState: (next: AppState) => void = () => {}): void 
   applyAppState = onState;
   $('pluginsAdd').addEventListener('click', showCatalog); $('pluginsRefresh').addEventListener('click', () => void refreshPlugins());
   $('pluginsSearch').addEventListener('input', filterPlugins);
+  onLanguageChange(filterPlugins);
   $('pluginsSetupLink').addEventListener('click', showConnection);
   $('pluginsOpenChatGPT').addEventListener('click', async () => { await run(window.api.openLink('https://chatgpt.com/plugins')); });
   $('pluginsLegalOpen').addEventListener('click', async () => { await run(window.api.openLegalNotices()); });
