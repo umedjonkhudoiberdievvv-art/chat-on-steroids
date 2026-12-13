@@ -1866,7 +1866,10 @@ async function readSessions(detail: 'reread' | 'changed' = 'reread'): Promise<vo
   const row = selectedId === null ? undefined : sessions.find(entry => entry.id === selectedId);
   if (selectedId && (changed.all || changed.ids.has(selectedId))) void reviewPanel?.refreshChatEdits();
   selectedTabFollow?.observe(row);
-  if (detail === 'changed' && selectedId !== null && activeDetailInFlight?.sessionId === selectedId) {
+  // A catalog refresh may originally wait on an old selection. If the user selects
+  // another chat and returns while it waits, let the current selection finish its
+  // detail read too; a redundant read here would fence out its valid reply.
+  while (detail === 'changed' && selectedId !== null && activeDetailInFlight?.sessionId === selectedId) {
     await activeDetailInFlight.promise;
     if (generation !== sessionsLoadGeneration || (detail === 'changed' && !visible)) return;
   }

@@ -568,10 +568,13 @@ it.each(['immediate', 'deferred'] as const)('keeps the prior transcript inert un
   const detail = (sum: SessionSummary, rows: SessionEvent[]) => ({ ok: true, data: { summary: sum, events: rows, total: rows.length,
     nextFrom: rows.reduce((cursor, event) => Math.max(cursor, event.seq + 1), 0) } });
 
-  // Begin an A refresh, then change ownership twice. A stale response cannot become current
-  // merely because the selected id later returns to A.
+  // Start the catalog refresh as well as the detail read, and let it begin waiting on old A.
+  // Otherwise the list timer can run only after the A/B/A sequence on a fast test host.
+  const readCatalog = vi.spyOn(api, 'listSessions');
   app.notifySession();
   await waitFor(() => expect(details.map(entry => entry.id)).toEqual([first.id]));
+  await waitFor(() => expect(readCatalog).toHaveBeenCalled());
+  await settle();
   (w.document.querySelector(`#sessionList [data-id="${second.id}"]`) as HTMLButtonElement).click();
   expect(w.document.getElementById('chatTitle')!.textContent).toBe('Session B');
   expect(timeline.textContent).toContain('A QUESTION');
@@ -605,6 +608,9 @@ it.each(['immediate', 'deferred'] as const)('keeps the prior transcript inert un
   expect(timeline.textContent).toContain('A QUESTION');
   expect(timeline.hasAttribute('inert')).toBe(true);
   expect(w.document.getElementById('sessionControlStatus')!.textContent).toBe('');
+
+  // Settling the older A read must not allow the catalog to supersede the newer A detail.
+  expect(details.map(entry => entry.id)).toEqual([first.id, second.id, first.id]);
 
   // A detail read also awaits turn traces before painting. Defer that reply past the old
   // timer-only settle boundary so the test must wait for the resulting UI, not elapsed ticks.
