@@ -47,7 +47,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { app } from 'electron';
 import { logInfo, logWarn } from './logger.js';
-import { APP_VERSION } from './version.js';
+import { APP_VERSION, CHAT_SYNC_RELEASE } from './version.js';
 import { isNewer, type UpdateStatus } from '../shared/types.js';
 
 // This installation is the user's fork. Updates must come from its own releases: the
@@ -134,6 +134,7 @@ export function manualDownloadName(
 
 /** Where "Get update" sends this installation: its exact file for `version`, else the page. */
 export function manualDownloadUrl(version: string | null, name: string | null = manualDownloadName()): string {
+  if (version === CHAT_SYNC_RELEASE.version) return `https://github.com/${REPO}/releases/tag/${CHAT_SYNC_RELEASE.tag}`;
   const page = `https://github.com/${REPO}/releases/latest`;
   return version && /^\d+\.\d+\.\d+$/.test(version) && name ? `https://github.com/${REPO}/releases/download/v${version}/${name}` : page;
 }
@@ -141,6 +142,8 @@ export function manualDownloadUrl(version: string | null, name: string | null = 
 /** `v2.0.3` -> `2.0.3`, and anything that is not a release tag -> null. */
 export function releaseVersion(tag: unknown): string | null {
   if (typeof tag !== 'string') return null;
+  // Accept only this exact historical tag, never general prerelease suffixes.
+  if (tag === CHAT_SYNC_RELEASE.tag) return CHAT_SYNC_RELEASE.version;
   const version = tag.trim().replace(/^v/, '');
   return /^\d+\.\d+\.\d+$/.test(version) ? version : null;
 }
@@ -183,6 +186,8 @@ let resetSignal = new AbortController();
  */
 /** Never shown: the pass that throws it can no longer write the status (`set` and the catch both check). */
 class SupersededPass extends Error {}
+/** The server answered but no longer selects a usable release. Not a transient network failure. */
+class InvalidRelease extends Error {}
 function stillCurrent(): void {
   if (stale()) throw new SupersededPass('the update state was reset while this pass was waiting');
 }
@@ -271,7 +276,13 @@ export function checkForUpdates(): Promise<void> {
       // relabeling HTTP, filesystem or other diagnostics. The log keeps the original.
       const reason = err instanceof TypeError && err.message === 'fetch failed' ? 'GitHub could not be reached' : err.message;
       if (stale()) return;
-      set({ stage: 'failed', error: reason });
+      if (err instanceof InvalidRelease) {
+        staged = null;
+        runAfterInstall = false;
+        set({ latest: null, stage: 'failed', error: reason });
+      } else {
+        set({ stage: 'failed', error: reason });
+      }
       logWarn(`update check failed: ${err.message}`);
     })
     .finally(() => {
@@ -293,7 +304,12 @@ async function runPass(): Promise<void> {
   // rest of this pass does with the answer.
   set({ checkedAt: Date.now() });
   // A newly published selection retires the previous executable authority before any file replacement.
-  if (staged?.version !== release.version || !isNewer(release.version, APP_VERSION)) staged = null;
+  // A manual-only tag must never authorize a self-install, even on a backported updater.
+  const manualOnly = release.version === CHAT_SYNC_RELEASE.version;
+  if (manualOnly || staged?.version !== release.version || !isNewer(release.version, APP_VERSION)) {
+    staged = null;
+    runAfterInstall = false;
+  }
   if (!isNewer(release.version, APP_VERSION)) {
     // Up to date, or ahead of the published release on a development build. Both mean nothing
     // to offer, and `latest` stays null so nothing in the UI claims otherwise.
@@ -301,7 +317,7 @@ async function runPass(): Promise<void> {
     return;
   }
   logInfo(`update: ${release.version} is available; this app is ${APP_VERSION}`);
-  const artifact = stagedArtifact();
+  const artifact = manualOnly ? null : stagedArtifact();
   // `latest` and what is being done about it are set in one go. Published separately, the
   // renderer would paint one frame of "a new version exists, and this install updates by
   // hand" for every install, including the ones about to download it themselves.
@@ -419,16 +435,16 @@ async function latestVersion(): Promise<string> {
     if (!/ answered (403|429)$/.test((err as Error).message)) throw err;
     return latestVersionFromPage();
   }
-  const body = (await response.json()) as { tag_name?: unknown };
-  const version = releaseVersion(body.tag_name);
-  if (!version) throw new Error('the latest release has no usable version tag');
+  const body = (await response.json()) as { tag_name?: unknown; draft?: unknown; prerelease?: unknown } | null;
+  const version = body?.draft || body?.prerelease ? null : releaseVersion(body?.tag_name);
+  if (!version) throw new InvalidRelease('the latest release has no usable version tag');
   return version;
 }
 
 /**
  * The newest release from the public page, for when the API declines: `/releases/latest`
  * redirects to `/releases/tag/v<version>`. A HEAD request reads only where it lands, and only a
- * landing on github.com counts.
+ * landing on this fork's own GitHub release page counts.
  */
 async function latestVersionFromPage(): Promise<string> {
   const response = await fetch(`https://github.com/${REPO}/releases/latest`, {
@@ -440,9 +456,11 @@ async function latestVersionFromPage(): Promise<string> {
   if (!response.ok) throw new Error(`the release page answered ${response.status}`);
   let landed: URL | null = null;
   try { landed = new URL(response.url); } catch { landed = null; }
-  const tag = landed?.origin === 'https://github.com' ? /\/releases\/tag\/([^/]+)$/.exec(landed.pathname)?.[1] : undefined;
-  const version = releaseVersion(tag ? decodeURIComponent(tag) : undefined);
-  if (!version) throw new Error('the release page named no usable version tag');
+  const prefix = `/${REPO}/releases/tag/`;
+  const tag = landed?.origin === 'https://github.com' && !landed.username && !landed.password &&
+    landed.pathname.startsWith(prefix) ? landed.pathname.slice(prefix.length) : undefined;
+  const version = releaseVersion(tag);
+  if (!version) throw new InvalidRelease('the release page named no usable version tag');
   return version;
 }
 
@@ -473,7 +491,8 @@ function assetUrl(version: string, name: string): string {
 async function get(url: string, timeout: number | AbortSignal, headers: Record<string, string> = {}): Promise<Response> {
   const response = await fetch(url, {
     signal: typeof timeout === 'number' ? AbortSignal.timeout(timeout) : timeout,
-    redirect: 'follow',
+    // Assets use GitHub's CDN. Metadata must come directly from our repository.
+    redirect: url === LATEST_RELEASE_API ? 'error' : 'follow',
     headers: { 'user-agent': `chat-on-steroids/${APP_VERSION}`, ...headers }
   });
   if (!response.ok) throw new Error(`${new URL(url).pathname.split('/').pop()} answered ${response.status}`);

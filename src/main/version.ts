@@ -14,12 +14,16 @@
 
 export const APP_VERSION = '2.1.66';
 
+/** The fork's one Windows-only manual release had a different GitHub tag than its app version. */
+export const CHAT_SYNC_RELEASE = { version: '2.1.65', tag: 'v2.1.65-chat-sync.1' } as const;
+
 /**
  * Standalone extension recovery must stay on the app's own release. Using GitHub's moving
  * `latest` asset can pair an older installed app with a newer, incompatible bridge protocol.
  */
 export function extensionDownloadUrl(version = APP_VERSION): string {
-  return `https://github.com/umedjonkhudoiberdievvv-art/chat-on-steroids/releases/download/v${encodeURIComponent(version)}/Chat-On-Steroids-Extension.zip`;
+  const tag = version === CHAT_SYNC_RELEASE.version ? CHAT_SYNC_RELEASE.tag : `v${version}`;
+  return `https://github.com/umedjonkhudoiberdievvv-art/chat-on-steroids/releases/download/${encodeURIComponent(tag)}/Chat-On-Steroids-Extension.zip`;
 }
 
 /**

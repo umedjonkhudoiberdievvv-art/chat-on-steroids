@@ -78,7 +78,7 @@ vi.mock('electron', () => ({
 const warnings: string[] = [];
 vi.mock('../src/main/logger.js', () => ({ logInfo: () => undefined, logWarn: (message: string) => warnings.push(message) }));
 
-const { APP_VERSION } = await import('../src/main/version.js');
+const { APP_VERSION, extensionDownloadUrl } = await import('../src/main/version.js');
 const { isNewer } = await import('../src/shared/types.js');
 const {
   applyStagedUpdate,
@@ -113,6 +113,8 @@ const sha256 = (body: string): string => createHash('sha256').update(body).diges
  */
 function github(options: {
   version?: string;
+  draft?: boolean;
+  prerelease?: boolean;
   body?: string;
   checksums?: string;
   fail?: 'release' | 'sums' | 'asset';
@@ -132,7 +134,7 @@ function github(options: {
     if (url.includes('api.github.com')) {
       if (options.apiStatus) return new Response('{"message":"API rate limit exceeded"}', { status: options.apiStatus });
       if (options.fail === 'release') return new Response('nope', { status: 503 });
-      return new Response(JSON.stringify({ tag_name: `v${version}` }), { status: 200 });
+      return new Response(JSON.stringify({ tag_name: `v${version}`, draft: options.draft, prerelease: options.prerelease }), { status: 200 });
     }
     if (url === 'https://github.com/umedjonkhudoiberdievvv-art/chat-on-steroids/releases/latest') {
       if (typeof options.page === 'number') return new Response(null, { status: options.page });
@@ -568,8 +570,47 @@ describe('finding a newer release', () => {
   it('reads a release tag, and refuses anything that is not one', () => {
     expect(releaseVersion('v2.1.0')).toBe('2.1.0');
     expect(releaseVersion('2.1.0')).toBe('2.1.0');
+    expect(releaseVersion('v2.1.65-chat-sync.1')).toBe('2.1.65');
+    expect(releaseVersion('v2.1.65-chat-sync.2')).toBeNull();
+    expect(releaseVersion('v2.1.66-chat-sync.1')).toBeNull();
     expect(releaseVersion('v2.1.0-rc.1')).toBeNull();
     expect(releaseVersion(null)).toBeNull();
+  });
+
+  it('resolves the Windows-only Chat Sync release without inventing a v2.1.65 asset or switching the bridge to latest', () => {
+    const releases = 'https://github.com/umedjonkhudoiberdievvv-art/chat-on-steroids/releases';
+    expect(manualDownloadUrl('2.1.65', 'Chat-On-Steroids-macOS-arm64.dmg')).toBe(`${releases}/tag/v2.1.65-chat-sync.1`);
+    expect(extensionDownloadUrl('2.1.65')).toBe(`${releases}/download/v2.1.65-chat-sync.1/Chat-On-Steroids-Extension.zip`);
+    expect(extensionDownloadUrl('2.1.66')).toBe(`${releases}/download/v2.1.66/Chat-On-Steroids-Extension.zip`);
+    expect(isNewer(releaseVersion('v2.1.66')!, '2.1.65')).toBe(true);
+  });
+
+  it.each([undefined, 403, 429])('recognises the manual-only release and retires a withdrawn staged installer (API %s)', async apiStatus => {
+    await asPlatform('win32', undefined, async () => {
+      github();
+      await checkForUpdates();
+      expect(updateStatus().stage).toBe('ready');
+      const { asked } = github({ version: '2.1.65-chat-sync.1', apiStatus });
+      await checkForUpdates();
+      expect(updateStatus()).toMatchObject({ latest: null, stage: 'idle', error: null });
+      expect(asked).toEqual(apiStatus ? ['latest', 'latest'] : ['latest']);
+      expect(markInstallOnQuit()).toBe(false);
+    });
+  });
+
+  it.each([{ draft: true }, { prerelease: true }])('refuses an unpublished or preview release even with a numeric tag: %o', async flags => {
+    github();
+    await asPlatform('win32', undefined, () => checkForUpdates());
+    expect(markInstallOnQuit(NEXT)).toBe(true);
+    const { asked } = github(flags);
+    await asPlatform('win32', undefined, () => checkForUpdates());
+    expect(updateStatus()).toMatchObject({ latest: null, stage: 'failed' });
+    expect(asked).toEqual(['latest']);
+    expect(markInstallOnQuit()).toBe(false);
+    github({ version: '100.0.0' });
+    await asPlatform('win32', undefined, () => checkForUpdates());
+    expect(updateStatus().stage).toBe('ready');
+    expect(installingVersion()).toBeNull();
   });
 
   /** A published downgrade must not install itself over a newer app. */
@@ -852,8 +893,10 @@ describe('one pass at a time, and one more next time the app opens', () => {
     }
   });
 
-  it('trusts the release page only when it lands on a version tag on github.com', async () => {
+  it('trusts the release page only when it lands on a version tag for this fork on github.com', async () => {
     for (const page of ['https://evil.example/umedjonkhudoiberdievvv-art/chat-on-steroids/releases/tag/v9.9.9',
+      'https://github.com/other/chat-on-steroids/releases/tag/v9.9.9',
+      'https://github.com/umedjonkhudoiberdievvv-art/chat-on-steroids/releases/tag/v9.9.9-rc.1',
       'https://github.com/umedjonkhudoiberdievvv-art/chat-on-steroids/releases', 404]) {
       resetUpdateForTests();
       github({ apiStatus: 403, page });
