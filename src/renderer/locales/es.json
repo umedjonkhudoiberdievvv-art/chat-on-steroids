@@ -3349,7 +3349,7 @@
   "Saved as {0}. Read it, then attach it on GitHub.": "Guardado como {0}. Léelo y luego adjúntalo en GitHub.",
   "Needed for a problem report. Read it before you attach it.": "Necesario para informar de un problema. Léelo antes de adjuntarlo.",
   "GitHub is open in your browser. Attach {0} in its Diagnostics report box yourself, then submit.": "GitHub está abierto en tu navegador. Adjunta tú mismo {0} en el campo «Diagnostics report» y luego envía.",
-  "GitHub opens with this filled in. You submit it there; the app sends nothing.": "GitHub se abre con esto ya rellenado. Lo envías allí; la app no envía nada.",
+  "Remove private details first. Known secrets are masked, but the link sends your draft to GitHub before you post. Long drafts are copied to the clipboard.": "Quita primero los datos privados. Los secretos detectados se ocultan, pero el enlace envía tu borrador a GitHub antes de publicarlo. Los borradores largos se copian al portapapeles.",
   "GitHub opened with a shortened text. The whole text could not be copied, so it stays here.": "GitHub se abrió con un texto acortado. No se pudo copiar el texto completo, así que se queda aquí.",
   "Choose a ChatGPT Project…": "Elegir un proyecto de ChatGPT…",
   "Use a new or an existing ChatGPT Project for this project's chats": "Usar un proyecto de ChatGPT nuevo o existente para los chats de este proyecto",

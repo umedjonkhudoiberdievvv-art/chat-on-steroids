@@ -3265,7 +3265,7 @@
   "Saved as {0}. Read it, then attach it on GitHub.": "{0} として保存しました。内容を確認してから GitHub に添付してください。",
   "Needed for a problem report. Read it before you attach it.": "問題の報告に必要です。添付する前に内容を確認してください。",
   "GitHub is open in your browser. Attach {0} in its Diagnostics report box yourself, then submit.": "GitHub がブラウザーで開いています。{0} を「Diagnostics report」欄に自分で添付してから送信してください。",
-  "GitHub opens with this filled in. You submit it there; the app sends nothing.": "この内容が入力された GitHub が開きます。送信はそこで行います。アプリは何も送信しません。",
+  "Remove private details first. Known secrets are masked, but the link sends your draft to GitHub before you post. Long drafts are copied to the clipboard.": "先に個人情報を削除してください。検出した機密情報は非表示になりますが、リンクを開くと投稿前に下書きが GitHub に送信されます。長い下書きはクリップボードにコピーされます。",
   "GitHub opened with a shortened text. The whole text could not be copied, so it stays here.": "GitHub は短くした文章で開きました。全文をコピーできなかったので、ここに残します。",
   "High contrast": "ハイコントラスト",
   "Black or white background with stronger text and lines. Your colors stay saved for when you turn it off.": "黒または白の背景で、文字と線をよりはっきり表示します。選んだ色は、オフにしたときのために保存されます。",

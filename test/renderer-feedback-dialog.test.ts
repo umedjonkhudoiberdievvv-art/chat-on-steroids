@@ -88,21 +88,34 @@ it('keeps the draft when the dialog is closed before it reached GitHub', async (
   expect($('feedbackReportNote').textContent).toContain('Saved as diagnostics-2026-10-24.txt');
 });
 
-it('puts the whole text on the clipboard when GitHub got a shortened one, and says so', async () => {
-  const { api, dialog } = await setup({ openFeedbackIssue: vi.fn(async () => ({ ok: true as const, data: { trimmed: true } })) });
+it('copies only the masked text from main when GitHub got a shortened one, and says so', async () => {
+  const safe = 'Very long\n\n1. Step for [redacted]';
+  const { api, dialog } = await setup({ openFeedbackIssue: vi.fn(async () => ({ ok: true as const, data: { trimmed: true, clipboardText: safe } })) });
   dialog.open();
   type('feedbackWhat', 'Very long');
-  type('feedbackSteps', '1. Step');
+  type('feedbackSteps', '1. Step for draft@example.test');
   $('feedbackSaveReport').click();
   await settle();
   await submit();
-  expect(api.writeClipboard).toHaveBeenCalledWith('Very long\n\n1. Step');
+  expect(api.writeClipboard).toHaveBeenCalledExactlyOnceWith(safe);
   expect($('feedbackDoneTrimmed').hidden).toBe(false);
+});
+
+it('keeps the draft without copying the original if the masked text is missing', async () => {
+  const { api, dialog } = await setup({ openFeedbackIssue: vi.fn(async () => ({ ok: true as const, data: { trimmed: true } })) });
+  dialog.open();
+  type('feedbackWhat', 'Private draft');
+  $('feedbackSaveReport').click();
+  await settle();
+  await submit();
+  expect(api.writeClipboard).not.toHaveBeenCalled();
+  expect($<HTMLTextAreaElement>('feedbackWhat').value).toBe('Private draft');
+  expect($('feedbackForm').hidden).toBe(false);
 });
 
 it('keeps the whole draft when GitHub got a shortened text and copying the rest failed, and says so', async () => {
   for (const failure of [async () => ({ ok: false as const, error: 'clipboard busy' }), async () => { throw new Error('gone'); }]) {
-    const { dialog } = await setup({ openFeedbackIssue: vi.fn(async () => ({ ok: true as const, data: { trimmed: true } })), writeClipboard: vi.fn(failure) });
+    const { dialog } = await setup({ openFeedbackIssue: vi.fn(async () => ({ ok: true as const, data: { trimmed: true, clipboardText: 'Very long' } })), writeClipboard: vi.fn(failure) });
     dialog.open();
     type('feedbackWhat', 'Very long');
     $('feedbackSaveReport').click();

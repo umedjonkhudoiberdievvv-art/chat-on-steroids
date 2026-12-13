@@ -2023,19 +2023,19 @@ export function registerIpc(getWindow: () => BrowserWindow | null, quitToInstall
   // "Save diagnostics report": one plain-text file for a bug report, personal details removed
   // (see diagnostics-report.ts). Revealed after saving so the user reads what they would share.
   // In-app feedback: GitHub's issue form, filled in, opens in the browser. The person reads it and
-  // submits it there; the app sends nothing itself. The diagnostics report is saved separately.
+  // submits it there; the URL already carries the masked draft. Diagnostics are saved separately.
   handle('feedback:openIssue', async (payload) => {
     const text = (max: number) => z.string().max(max);
     const report = z.object({ kind: z.literal('bug'), what: text(4000).refine(value => value.trim().length > 0), steps: text(4000).optional(),
       frequency: z.enum(['Every time', 'Sometimes', 'It happened once']).optional() }).strict().parse(payload);
     const bridge = await bridgeStatus();
-    const { url, trimmed } = feedbackIssueUrl(report, {
+    const { url, ...draft } = feedbackIssueUrl(report, {
       version: app.getVersion(), os: operatingSystemName(process.platform, systemVersion()), arch: process.arch,
       extension: bridge.paired || bridge.extensionVersion ? { present: bridge.present, version: bridge.extensionVersion } : null
     });
     await shell.openExternal(url);
-    logInfo(`feedback: opened GitHub's ${report.kind === 'bug' ? 'bug report' : 'feature request'} form, filled in${trimmed ? ' (text shortened to fit the link)' : ''}`);
-    return { trimmed };
+    logInfo(`feedback: opened GitHub's ${report.kind === 'bug' ? 'bug report' : 'feature request'} form, filled in${draft.trimmed ? ' (text shortened to fit the link)' : ''}`);
+    return draft;
   });
 
   handle('diagnostics:saveReport', async () => {

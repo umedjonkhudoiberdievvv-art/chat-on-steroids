@@ -3265,7 +3265,7 @@
   "Saved as {0}. Read it, then attach it on GitHub.": "Đã lưu thành {0}. Hãy đọc rồi đính kèm trên GitHub.",
   "Needed for a problem report. Read it before you attach it.": "Cần cho báo cáo sự cố. Hãy đọc trước khi đính kèm.",
   "GitHub is open in your browser. Attach {0} in its Diagnostics report box yourself, then submit.": "GitHub đang mở trong trình duyệt. Tự đính kèm {0} vào ô “Diagnostics report” rồi gửi.",
-  "GitHub opens with this filled in. You submit it there; the app sends nothing.": "GitHub mở với nội dung đã điền sẵn. Bạn gửi ở đó; ứng dụng không gửi gì.",
+  "Remove private details first. Known secrets are masked, but the link sends your draft to GitHub before you post. Long drafts are copied to the clipboard.": "Hãy xóa thông tin riêng tư trước. Các thông tin bí mật được phát hiện sẽ bị ẩn, nhưng khi bạn mở liên kết, bản nháp sẽ được gửi tới GitHub trước khi đăng. Bản nháp dài được sao chép vào bộ nhớ tạm.",
   "GitHub opened with a shortened text. The whole text could not be copied, so it stays here.": "GitHub đã mở với văn bản rút gọn. Không thể sao chép toàn bộ văn bản, nên nó vẫn ở đây.",
   "High contrast": "Độ tương phản cao",
   "Black or white background with stronger text and lines. Your colors stay saved for when you turn it off.": "Nền đen hoặc trắng, chữ và đường kẻ rõ hơn. Màu bạn chọn vẫn được lưu để dùng khi tắt chế độ này.",

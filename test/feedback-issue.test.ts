@@ -16,6 +16,32 @@ describe('the prefilled GitHub issue', () => {
     expect(trimmed).toBe(false);
   });
 
+  it('masks the draft before deriving a title, including recognizable credentials and home folders', () => {
+    const report = {
+      kind: 'bug' as const,
+      what: 'Sign-in for draft@example.test failed.\nAuthorization: Bearer example-placeholder',
+      steps: 'Open /Users/Example/Documents and C:\\Users\\Example\\Documents'
+    };
+    const draft = feedbackIssueUrl(report, env);
+    expect(fields(draft.url)).toMatchObject({
+      title: 'Sign-in for [redacted] failed.',
+      what: 'Sign-in for [redacted] failed.\nAuthorization: Bearer [redacted]',
+      repro: 'Open /Users/[redacted]/Documents and C:\\Users\\[redacted]\\Documents'
+    });
+    expect(draft).not.toHaveProperty('clipboardText');
+  });
+
+  it('keeps a masked copy of the whole draft when shortening a link with an incomplete character', () => {
+    const text = 'Я'.repeat(2000);
+    const draft = feedbackIssueUrl({
+      kind: 'bug', what: 'Report \uD800 ' + text + ' draft@example.test',
+      steps: '  Authorization: Bearer example-placeholder  '
+    }, env);
+    expect(draft.url.length).toBeLessThanOrEqual(MAX_ISSUE_URL);
+    expect(fields(draft.url).what).toMatch(/^Report \uFFFD Я+…$/u);
+    expect(draft).toMatchObject({ trimmed: true, clipboardText: 'Report \uFFFD ' + text + ' [redacted]\n\nAuthorization: Bearer [redacted]' });
+  });
+
   it('says what it knows about the extension, and nothing it does not', () => {
     const extension = (value: typeof env.extension | null) =>
       fields(feedbackIssueUrl({ kind: 'bug', what: 'x' }, { ...env, extension: value }).url).extension;

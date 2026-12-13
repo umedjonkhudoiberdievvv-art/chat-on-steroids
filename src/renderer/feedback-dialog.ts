@@ -90,10 +90,10 @@ export function initFeedbackDialog(
       const reply = await api.openFeedbackIssue(sending);
       if (!reply.ok) { showError(t(reply.error)); return; }
       if (reply.data.trimmed) {
-        // The link carries what fits; the whole text waits on the clipboard to be pasted there.
-        const whole = [sending.what.trim(), sending.steps?.trim()].filter(Boolean).join('\n\n');
+        // Never fall back to the unmasked draft, even if main did not return clipboard text.
+        const whole = reply.data.clipboardText;
         // A failed copy keeps the draft: GitHub then holds only the shortened text, and the rest is here.
-        const copied = await api.writeClipboard(whole).catch(() => null);
+        const copied = whole ? await api.writeClipboard(whole).catch(() => null) : null;
         if (!copied?.ok || !copied.data) {
           showError(t('GitHub opened with a shortened text. The whole text could not be copied, so it stays here.'));
           return;

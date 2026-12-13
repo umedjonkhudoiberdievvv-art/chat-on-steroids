@@ -2053,6 +2053,17 @@ describe('in-app feedback', () => {
     expect(url.searchParams.get('frequency')).toBe('Sometimes');
   });
 
+  it('returns only the masked draft for copying when the report is shortened', async () => {
+    const text = 'Я'.repeat(2000);
+    const reply = await handlers.get('feedback:openIssue')!(null, {
+      kind: 'bug', what: 'draft@example.test\n' + text, steps: 'Open /home/Example/Documents'
+    });
+    const url = new URL(vi.mocked(shell.openExternal).mock.calls.at(-1)![0] as string);
+    expect(url.searchParams.get('title')).toBe('[redacted]');
+    expect(url.searchParams.get('repro')).toBe('Open /home/[redacted]/Documents');
+    expect(reply).toEqual({ ok: true, data: { trimmed: true, clipboardText: '[redacted]\n' + text + '\n\nOpen /home/[redacted]/Documents' } });
+  });
+
   it.each([
     { kind: 'bug', what: '   ' },
     // New features come as pull requests: the app opens no idea form (2026-11-01).

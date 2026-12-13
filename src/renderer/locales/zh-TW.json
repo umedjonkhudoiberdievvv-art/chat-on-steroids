@@ -3265,7 +3265,7 @@
   "Saved as {0}. Read it, then attach it on GitHub.": "已儲存為 {0}。請閱讀後再附加到 GitHub。",
   "Needed for a problem report. Read it before you attach it.": "回報問題時需要。附加前請先閱讀。",
   "GitHub is open in your browser. Attach {0} in its Diagnostics report box yourself, then submit.": "GitHub 已在瀏覽器中開啟。請自己把 {0} 附加到「Diagnostics report」欄位中，然後送出。",
-  "GitHub opens with this filled in. You submit it there; the app sends nothing.": "GitHub 會開啟並已填好這些內容。在那裡由你送出；應用程式不會傳送任何內容。",
+  "Remove private details first. Known secrets are masked, but the link sends your draft to GitHub before you post. Long drafts are copied to the clipboard.": "請先移除私人資料。系統會隱藏偵測到的機密資訊，但開啟連結時，草稿會在發布前傳送至 GitHub。較長的草稿會複製到剪貼簿。",
   "GitHub opened with a shortened text. The whole text could not be copied, so it stays here.": "GitHub 已用縮短的文字開啟。完整文字無法複製，因此保留在這裡。",
   "High contrast": "高對比",
   "Black or white background with stronger text and lines. Your colors stay saved for when you turn it off.": "黑色或白色背景，文字與線條更清楚。關閉後會恢復你選擇的顏色。",

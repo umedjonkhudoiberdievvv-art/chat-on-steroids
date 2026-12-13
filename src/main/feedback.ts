@@ -1,9 +1,11 @@
 import os from 'node:os';
+import { toUSVString } from 'node:util';
+import { redactPersonalText, redactSecretText } from './redaction.js';
 
 /**
  * In-app feedback: a GitHub issue form opened in the person's browser with what they wrote and
  * what the app knows (version, system, architecture, the extension) already filled in. They read
- * it and submit it there; nothing is sent from the app. The form's field ids are the ones in
+ * it and submit it there, but opening the link already sends its query to GitHub. The field ids are in
  * .github/ISSUE_TEMPLATE, and the dropdown answers are their option texts word for word.
  */
 
@@ -93,26 +95,32 @@ function address(fields: ReadonlyArray<readonly [string, string | undefined]>): 
  * The issue form's address. Text that does not fit in a link is shortened, the longest field
  * first, by whole characters, and ends with "…"; `trimmed` says so, so the person can paste the rest.
  */
-export function feedbackIssueUrl(report: FeedbackReport, env: FeedbackEnvironment): { url: string; trimmed: boolean } {
-  const text: Array<[string, string]> = [['what', report.what.trim()], ['repro', report.steps?.trim() ?? '']];
-  const fixed: Array<[string, string | undefined]> = [['template', 'bug_report.yml'], ['title', titleOf(report.what)], ['version', env.version],
+export function feedbackIssueUrl(report: FeedbackReport, env: FeedbackEnvironment):
+  { url: string; trimmed: false } | { url: string; trimmed: true; clipboardText: string } {
+  // Mask before deriving the title or shortening the link. The clipboard must use the same
+  // masked fields, including any text that did not fit in the link.
+  const mask = (value: string) => redactPersonalText(redactSecretText(toUSVString(value.trim())));
+  const what = mask(report.what);
+  const steps = mask(report.steps ?? '');
+  const text: Array<[string, string]> = [['what', what], ['repro', steps]];
+  const fixed: Array<[string, string | undefined]> = [['template', 'bug_report.yml'], ['title', titleOf(what)], ['version', env.version],
     ['operating_system', env.os], ['architecture', architecture(env.arch)], ['extension', extensionAnswer(env.extension, env.version)]];
   const tail: Array<[string, string | undefined]> = [['frequency', report.frequency]];
   const build = () => address([...fixed, ...text, ...tail]);
   let url = build();
   let trimmed = false;
   while (url.length > MAX_ISSUE_URL) {
-    const longest = text.reduce((a, b) => encodeURIComponent(b[1]).length > encodeURIComponent(a[1]).length ? b : a);
+    const longest = text.reduce((a, b) => encodedLength(b[1]) > encodedLength(a[1]) ? b : a);
     const chars = charsOf(longest[1].replace(/…$/u, ''));
     if (!chars.length) break;
     // Drop characters from the end until their encoded length covers the excess. A character can
     // cost far more than one byte (a family emoji is over 50 encoded), so it is measured, never assumed.
     const excess = url.length - MAX_ISSUE_URL;
     let keep = chars.length, dropped = 0;
-    while (keep > 0 && dropped < excess) dropped += new URLSearchParams({ x: chars[--keep]! }).toString().length - 2;
+    while (keep > 0 && dropped < excess) dropped += encodedLength(chars[--keep]!);
     longest[1] = `${chars.slice(0, keep).join('').trimEnd()}…`;
     trimmed = true;
     url = build();
   }
-  return { url, trimmed };
+  return trimmed ? { url, trimmed, clipboardText: [what, steps].filter(Boolean).join('\n\n') } : { url, trimmed };
 }
