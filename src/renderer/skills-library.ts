@@ -1,7 +1,7 @@
 import type { AppApi } from '../preload/index.js';
 import { parseGitHubSkillUrl, type GitHubSkillUpdateCheck, type ManagedSkill } from '../shared/skills.js';
 import { $, el, icon, initCardMenuDismissal, run, toast } from './dom.js';
-import { currentLanguage, t, tn, ui } from './i18n.js';
+import { currentLanguage, onLanguageChange, t, tn, ui } from './i18n.js';
 
 /** The managed CoS library only; project and user-discovered skills stay in composer discovery. */
 export function initSkillsLibrary(api: AppApi): () => void {
@@ -80,7 +80,7 @@ export function initSkillsLibrary(api: AppApi): () => void {
     const installed = new Set(skills.map(skill => skill.id));
     const query = $<HTMLInputElement>('skillsSearch').value.trim().toLocaleLowerCase();
     const available = recommended.filter(entry => !installed.has(entry.id) &&
-      `${entry.id} ${entry.name} ${entry.description} ${t(entry.description)}`.toLocaleLowerCase().includes(query));
+      `/${entry.id} ${entry.name} ${entry.description} ${t(entry.description)}`.toLocaleLowerCase().includes(query));
     section.hidden = available.length === 0;
     ui($('skillsRecommendedCount'), 'textContent', () => tn('{0} skill', '{0} skills', available.length));
     const host = $('skillsRecommended');
@@ -127,13 +127,13 @@ export function initSkillsLibrary(api: AppApi): () => void {
       return;
     }
     const query = $<HTMLInputElement>('skillsSearch').value.trim().toLocaleLowerCase();
-    const visible = skills.filter(skill => `${skill.id} ${skill.name} ${skill.description}`.toLocaleLowerCase().includes(query));
+    const visible = skills.filter(skill => `/${skill.id} ${skill.name} ${skill.description}`.toLocaleLowerCase().includes(query));
     if (installedCount !== skills.length) {
       installedCount = skills.length;
       ui($('skillsCount'), 'textContent', () => tn('{0} skill', '{0} skills', skills.length));
     }
     if (!visible.length) {
-      const empty = skills.length
+      const empty = () => skills.length
         ? t('No skills match your search.')
         : t('No skills installed yet. Import a folder, SKILL.md, or GitHub link to get started.');
       host.replaceChildren(el('p', 'plugin-no-results muted', empty));
@@ -154,7 +154,7 @@ export function initSkillsLibrary(api: AppApi): () => void {
       const entry = el('div', 'plugin-entry pet-library-entry');
       const artwork = el('div', 'skill-library-icon'); artwork.append(icon('i-skill'));
       const title = el('div', 'plugin-card-title');
-      title.append(el('h2', '', skill.name), el('p', 'muted', skill.description || t('Reusable instructions for this workspace.')));
+      title.append(el('h2', '', skill.name), el('p', 'muted', skill.description || (() => t('Reusable instructions for this workspace.'))));
       const foot = el('div', 'plugin-card-foot');
       foot.append(el('span', 'skill-library-id', `/${skill.id}`));
       if (skill.enabled === false) foot.append(el('span', 'skill-library-disabled', () => t('Disabled')));
@@ -381,6 +381,12 @@ export function initSkillsLibrary(api: AppApi): () => void {
   };
 
   $('skillsSearch').addEventListener('input', render);
+  onLanguageChange(() => {
+    // The translation walker changes labels, not which recommendations match.
+    if (!$<HTMLInputElement>('skillsSearch').value.trim()) return;
+    if (loaded || loadFailed) render();
+    else renderRecommended();
+  });
   const loadList = (): Promise<boolean> => update(api.listManagedSkills(), true);
   const refresh = (force: boolean): void => {
     void (async () => { if (await loadList()) await checkUpdates(force); })();

@@ -79,6 +79,8 @@ it('shows the managed library, imports both source shapes, filters and removes o
   const search = w.document.getElementById('skillsSearch') as HTMLInputElement;
   const fileCard = w.document.querySelector('[data-skill-id="file"]');
   const folderCard = w.document.querySelector('[data-skill-id="folder"]');
+  search.value = '  /FILE '; search.dispatchEvent(new w.Event('input'));
+  expect([...w.document.querySelectorAll('.skill-library-card')]).toEqual([fileCard]);
   search.value = 'file'; search.dispatchEvent(new w.Event('input'));
   expect(w.document.querySelectorAll('.skill-library-card')).toHaveLength(1);
   expect(w.document.querySelector('[data-skill-id="file"]')).toBe(fileCard);
@@ -251,6 +253,8 @@ it('offers recommended skills that are not installed yet and installs one on req
   expect(w.document.getElementById('skillsRecommendedSection')!.hidden).toBe(false);
   const recommendedCard = w.document.querySelector('[data-recommended-skill-id="code-review"]');
   const search = w.document.getElementById('skillsSearch') as HTMLInputElement;
+  search.value = '/code-review'; search.dispatchEvent(new w.Event('input'));
+  expect([...w.document.querySelectorAll('[data-recommended-skill-id]')]).toEqual([recommendedCard]);
   search.value = 'writing'; search.dispatchEvent(new w.Event('input'));
   expect(recommendedCard!.isConnected).toBe(false);
   search.value = ''; search.dispatchEvent(new w.Event('input'));
@@ -290,6 +294,7 @@ it('shows recommended skill descriptions in the interface language and finds the
     search.value = 'befunde'; search.dispatchEvent(new w.Event('input'));
     await vi.waitFor(() => expect([...w.document.querySelectorAll<HTMLElement>('[data-recommended-skill-id]')].map(item => item.dataset.recommendedSkillId)).toEqual(['code-review']), { timeout: 10_000 });
     setLanguage('en');
+    expect(w.document.getElementById('skillsRecommendedSection')!.hidden).toBe(true);
     search.value = ''; search.dispatchEvent(new w.Event('input'));
     expect(w.document.querySelector('[data-recommended-skill-id="clear-writing"] p.muted')?.textContent).toBe(writing.description);
   } finally { setLanguage('en'); }
