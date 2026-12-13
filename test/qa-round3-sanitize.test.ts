@@ -1,5 +1,7 @@
 // Round 3 regressions: all cases assert the required behavior directly.
-import { describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
 import { isSafePath, sanitizeUntrusted, wrapUntrusted } from '../src/main/security-sanitize';
 
 const flags = (text: string): boolean => sanitizeUntrusted(text).flagged;
@@ -226,8 +228,20 @@ describe('A09 clean checks: isSafePath', () => {
   });
 
   it('resolves 8.3 short names before comparing', () => {
-    expect(isSafePath('C:/PROGRA~1', ['C:/Program Files'])).toBe(true);
-    expect(isSafePath('C:/PROGRA~1', ['C:/Windows'])).toBe(false);
+    // Only host-native paths reach realpath; NTFS short-name generation is optional.
+    const shortName = path.resolve('fixture', 'PROGRA~1');
+    const longName = path.resolve('fixture', 'Program Files');
+    const other = path.resolve('fixture', 'Windows');
+    const realpath = vi.spyOn(fs.realpathSync, 'native').mockImplementation(
+      file => file === shortName ? longName : String(file),
+    );
+    try {
+      expect(isSafePath(shortName, [longName])).toBe(true);
+      expect(isSafePath(shortName, [other])).toBe(false);
+      expect(realpath).toHaveBeenCalledWith(shortName);
+    } finally {
+      realpath.mockRestore();
+    }
   });
 
   it('documents that ADS stays inside the root (accepted, not an escape)', () => {
